@@ -29,8 +29,6 @@ const DOWN: Color32 = Color32::from_rgb(0xff, 0xb4, 0x54);
 const SEL: Color32 = Color32::from_rgb(0xff, 0xf2, 0x75);
 const RULER: f32 = 22.0;
 const KEYS: f32 = 46.0;
-const WHITE_KEY: Color32 = Color32::from_rgb(0xc9, 0xcd, 0xd6);
-const BLACK_KEY_TOP: Color32 = Color32::from_rgb(0x1b, 0x1e, 0x25);
 
 #[derive(Clone, Copy, PartialEq)]
 enum Tool {
@@ -105,6 +103,17 @@ struct App {
     drag: Option<Drag>,
     status: String,
     shot: Option<(String, u32)>,
+}
+
+/// `rect` filled with a horizontal gradient from `left` to `right`
+fn gradient(p: &egui::Painter, rect: Rect, left: Color32, right: Color32) {
+    let mut mesh = egui::Mesh::default();
+    for (pos, col) in [(rect.left_top(), left), (rect.right_top(), right), (rect.right_bottom(), right), (rect.left_bottom(), left)] {
+        mesh.colored_vertex(pos, col);
+    }
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(0, 2, 3);
+    p.add(egui::Shape::mesh(mesh));
 }
 
 fn read_wav(path: &str) -> Result<(Vec<f64>, u32), String> {
@@ -573,27 +582,51 @@ impl App {
         // selected notes lit
         let keys = Rect::from_min_max(Pos2::new(r.left(), area.top()), Pos2::new(area.left(), r.bottom()));
         let kp = p.with_clip_rect(keys);
-        kp.rect_filled(keys, 0.0, WHITE_KEY);
         let black = |m: i64| [1, 3, 6, 8, 10].contains(&m.rem_euclid(12));
         let lit: std::collections::HashSet<i64> = self.sel.iter().filter_map(|i| self.notes.get(*i)).map(|n| (n.pitch + n.shift / 100.0).round() as i64).collect();
-        for m in m_lo..=m_hi {
-            let (top_y, bottom_y) = (y_of(m as f64 + 0.5), y_of(m as f64 - 0.5));
-            if !black(m) {
-                // a white key reaches into the black lanes beside it
-                let up = if black(m + 1) { y_of(m as f64 + 1.0) } else { top_y };
-                let down = if black(m - 1) { y_of(m as f64 - 1.0) } else { bottom_y };
-                if lit.contains(&m) {
-                    kp.rect_filled(Rect::from_min_max(Pos2::new(keys.left(), up), Pos2::new(keys.right(), down)), 0.0, ACCENT.gamma_multiply(0.55));
-                }
-                kp.line_segment([Pos2::new(keys.left(), down), Pos2::new(keys.right(), down)], Stroke::new(1.0, Color32::from_rgb(0x8a, 0x90, 0x9c)));
-            }
-        }
+        // the keys lie with their fronts towards the roll: lit from above, so each white key is darker at its back
+        // (the left), bright towards its front, with a rounded front edge and a hairline gap to the next key
         for m in m_lo..=m_hi {
             if black(m) {
-                let rect = Rect::from_min_max(Pos2::new(keys.left(), y_of(m as f64 + 0.5)), Pos2::new(keys.left() + keys.width() * 0.6, y_of(m as f64 - 0.5)));
-                kp.rect_filled(rect.shrink2(Vec2::new(0.0, 0.5)), 2.0, if lit.contains(&m) { ACCENT } else { BLACK_KEY_TOP });
+                continue;
             }
+            let up = if black(m + 1) { y_of(m as f64 + 1.0) } else { y_of(m as f64 + 0.5) };
+            let down = if black(m - 1) { y_of(m as f64 - 1.0) } else { y_of(m as f64 - 0.5) };
+            let key = Rect::from_min_max(Pos2::new(keys.left(), up + 0.5), Pos2::new(keys.right() - 1.0, down - 0.5));
+            let (back, front) = if lit.contains(&m) {
+                (Color32::from_rgb(0x2a, 0x9e, 0x7c), Color32::from_rgb(0x6c, 0xe8, 0xc0))
+            } else {
+                (Color32::from_rgb(0xa9, 0xae, 0xb8), Color32::from_rgb(0xec, 0xee, 0xf2))
+            };
+            gradient(&kp, key, back, front);
+            // the front: a rounded lip, a little darker, and the key's lower edge in shade
+            let lip = Rect::from_min_max(Pos2::new(key.right() - 3.0, key.top()), key.max);
+            kp.rect_filled(lip, egui::CornerRadius { nw: 0, sw: 0, ne: 3, se: 3 }, front.gamma_multiply(0.86));
+            kp.line_segment([Pos2::new(key.left(), key.bottom()), Pos2::new(key.right(), key.bottom())], Stroke::new(1.0, Color32::from_rgb(0x6e, 0x74, 0x80)));
+            kp.line_segment([Pos2::new(key.left(), key.top()), Pos2::new(key.right() - 3.0, key.top())], Stroke::new(1.0, Color32::from_white_alpha(70)));
         }
+        // the black keys: raised, so a soft shadow falls on the white keys below and in front; dark at the back,
+        // a little lighter towards the front with a bevelled front cap and a highlight along the top edge
+        for m in m_lo..=m_hi {
+            if !black(m) {
+                continue;
+            }
+            let rect = Rect::from_min_max(Pos2::new(keys.left(), y_of(m as f64 + 0.5) + 0.5), Pos2::new(keys.left() + keys.width() * 0.62, y_of(m as f64 - 0.5) - 0.5));
+            for (k, alpha) in [(3.0, 30u8), (2.0, 45), (1.0, 60)] {
+                kp.rect_filled(rect.translate(Vec2::new(k, k)), 2.0, Color32::from_black_alpha(alpha));
+            }
+            let (back, front) = if lit.contains(&m) {
+                (Color32::from_rgb(0x12, 0x6b, 0x52), Color32::from_rgb(0x37, 0xd6, 0xa4))
+            } else {
+                (Color32::from_rgb(0x0b, 0x0c, 0x0f), Color32::from_rgb(0x34, 0x39, 0x43))
+            };
+            gradient(&kp, rect, back, front);
+            let cap = Rect::from_min_max(Pos2::new(rect.right() - 4.0, rect.top()), rect.max);
+            kp.rect_filled(cap, egui::CornerRadius { nw: 0, sw: 0, ne: 2, se: 2 }, front.gamma_multiply(1.25));
+            kp.line_segment([Pos2::new(rect.left(), rect.top() + 0.5), Pos2::new(rect.right() - 4.0, rect.top() + 0.5)], Stroke::new(1.0, Color32::from_white_alpha(38)));
+        }
+        // the keybed's shade at the back
+        gradient(&kp, Rect::from_min_max(keys.min, Pos2::new(keys.left() + 6.0, keys.bottom())), Color32::from_black_alpha(90), Color32::TRANSPARENT);
         kp.line_segment([Pos2::new(keys.right() - 0.5, keys.top()), Pos2::new(keys.right() - 0.5, keys.bottom())], Stroke::new(1.0, GRID));
         // the names with their octave (middle C, MIDI 60, is C4): every white key when the lanes are tall enough, C
         // and F when less, only C when small
