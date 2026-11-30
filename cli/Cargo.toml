@@ -8,6 +8,10 @@ publish = false
 name = "pe-render"
 path = "src/render.rs"
 
+[[bin]]
+name = "pe-bench"
+path = "src/bench.rs"
+
 [dependencies]
 pitch-core = { path = "../core" }
 hound = "3"

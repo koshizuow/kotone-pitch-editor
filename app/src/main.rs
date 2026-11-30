@@ -62,12 +62,55 @@ struct Drag {
     grabbed: usize,
 }
 
+/// a render the renderer finished: for edit `gen`, the changed samples (start, values)
+struct Done {
+    gen: u64,
+    parts: Vec<(usize, Vec<f64>)>,
+    redone: usize,
+    ms: f64,
+}
+
+struct Renderer {
+    tx: mpsc::Sender<(u64, Vec<Note>, Vec<Bump>)>,
+    rx: mpsc::Receiver<Done>,
+    /// the latest edit sent and the latest done
+    gen: u64,
+    done: u64,
+}
+
+impl Renderer {
+    /// a thread with the take's render session: it takes the newest edit waiting (older ones are skipped), brings
+    /// the render up to it and sends the changed samples back
+    fn start(t: &Take, ctx: egui::Context) -> Renderer {
+        let (tx, jobs) = mpsc::channel::<(u64, Vec<Note>, Vec<Bump>)>();
+        let (done_tx, rx) = mpsc::channel();
+        let mut s = render::Session::new(t.x.clone(), t.rate, t.f0.clone(), t.midi.clone());
+        std::thread::spawn(move || {
+            while let Ok(mut job) = jobs.recv() {
+                while let Ok(newer) = jobs.try_recv() {
+                    job = newer;
+                }
+                let started = std::time::Instant::now();
+                let (changed, redone) = s.update(&job.1, &job.2);
+                let parts = changed.iter().map(|&(a, b)| (a, s.out[a..b].to_vec())).collect();
+                if done_tx.send(Done { gen: job.0, parts, redone, ms: started.elapsed().as_secs_f64() * 1000.0 }).is_err() {
+                    return;
+                }
+                ctx.request_repaint();
+            }
+        });
+        Renderer { tx, rx, gen: 0, done: 0 }
+    }
+}
+
 struct App {
     name: String,
     take: Option<Take>,
     loading: Option<mpsc::Receiver<Result<Take, String>>>,
     notes: Vec<Note>,
     rendered: Vec<f64>,
+    /// the renderer on its own thread: edits go to it, the changed audio comes back (playback goes on meanwhile)
+    renderer: Option<Renderer>,
     sel: BTreeSet<usize>,
     tool: Tool,
     snap: bool,
@@ -196,6 +239,7 @@ impl App {
             loading: Some(rx),
             notes: Vec::new(),
             rendered: Vec::new(),
+            renderer: None,
             sel: BTreeSet::new(),
             tool: Tool::Pitch,
             snap: true,
@@ -225,16 +269,40 @@ impl App {
         }
     }
 
+    /// the notes and bumps to the renderer (it works on the latest it has; playback keeps the last render meanwhile)
     fn render(&mut self) {
-        let Some(t) = &self.take else { return };
-        let started = std::time::Instant::now();
-        let (y, changed) = render::render(&t.x, t.rate, &t.f0, &t.midi, &self.notes, &self.bumps);
-        self.rend32 = std::sync::Arc::new(y.iter().map(|v| *v as f32).collect());
-        self.rendered = y;
-        self.status = format!("渲染完成（{} 段，{:.0} ms）", changed.len(), started.elapsed().as_secs_f64() * 1000.0);
-        // playing on, with the new render from the same place
-        if let (Some(_), Some(p), false) = (&self.play, &self.player, self.listen_take) {
-            p.swap(self.rend32.clone());
+        if let Some(r) = &mut self.renderer {
+            r.gen += 1;
+            let _ = r.tx.send((r.gen, self.notes.clone(), self.bumps.clone()));
+            self.status = "渲染中…（播放用上一次的結果）".into();
+        }
+    }
+
+    /// what the renderer sent back since the last frame, applied; `block`: wait until it has done the latest edit
+    fn take_renders(&mut self, block: bool) {
+        loop {
+            let Some(r) = &mut self.renderer else { return };
+            if r.done == r.gen {
+                return;
+            }
+            let got = if block { r.rx.recv().ok() } else { r.rx.try_recv().ok() };
+            let Some(Done { gen, parts, redone, ms }) = got else { return };
+            r.done = gen;
+            let mut f32s = (*self.rend32).clone();
+            for (at, v) in parts {
+                self.rendered[at..at + v.len()].copy_from_slice(&v);
+                for (o, s) in f32s[at..at + v.len()].iter_mut().zip(&v) {
+                    *o = *s as f32;
+                }
+            }
+            self.rend32 = std::sync::Arc::new(f32s);
+            if gen == r.gen {
+                self.status = format!("渲染完成（重算 {redone} 段，{ms:.0} ms）");
+            }
+            // playing on, with the new render from the same place
+            if let (Some(_), Some(p), false) = (&self.play, &self.player, self.listen_take) {
+                p.swap(self.rend32.clone());
+            }
         }
     }
 
@@ -304,6 +372,7 @@ impl App {
 
     /// the render as a 24-bit WAV at the take's rate, beside the take (TAKE_edited.wav)
     fn export(&mut self) {
+        self.take_renders(true);
         let Some(t) = &self.take else { return };
         let out = format!("{}_edited.wav", self.path.trim_end_matches(".wav").trim_end_matches(".WAV"));
         let spec = hound::WavSpec { channels: 1, sample_rate: t.rate, bits_per_sample: 24, sample_format: hound::SampleFormat::Int };
@@ -901,6 +970,7 @@ impl eframe::App for App {
                             self.ppn = (560.0 / (hi - lo + 8.0)).clamp(8.0, 30.0);
                         }
                         self.status = format!("就緒：{} 個音", self.notes.len());
+                        self.renderer = Some(Renderer::start(&t, ctx.clone()));
                         self.take = Some(t);
                         if self.load_project() {
                             self.render();
@@ -927,6 +997,7 @@ impl eframe::App for App {
                 }
             }
         }
+        self.take_renders(false);
         if ctx.memory(|m| m.focused().is_none()) {
             self.keys(ctx);
         }
@@ -1101,6 +1172,7 @@ mod tests {
         }
         assert!(h.state().take.is_some(), "the take did not load: {}", h.state().status);
         h.run_steps(3);
+        h.state_mut().take_renders(true);
         h
     }
 
@@ -1152,6 +1224,10 @@ mod tests {
         // the pitch tool: dragged up 1.2 semitones' distance it lands on the semitone above
         let p = at(&h, 0);
         drag(&mut h, p, p - Vec2::new(0.0, 1.2 * ppn));
+        // the render comes from its thread: the status says so meanwhile, then the audio is there
+        assert!(h.state().status.starts_with("渲染中") || h.state().renderer.as_ref().unwrap().done == h.state().renderer.as_ref().unwrap().gen);
+        h.state_mut().take_renders(true);
+        assert!(h.state().status.starts_with("渲染完成"), "{}", h.state().status);
         let a = h.state();
         assert!((a.notes[0].pitch + a.notes[0].shift / 100.0 - 58.0).abs() < 1e-3, "snapped: shift {}", a.notes[0].shift);
         assert!(a.sel.contains(&0) && a.dirty);

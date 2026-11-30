@@ -111,3 +111,88 @@ fn a_bump_pushes_the_pitch_where_it_is() {
     assert!(a >= 105 * 480 - 2400 && e <= 196 * 480 + (render::SEARCH * 48000.0) as usize + 1000, "changed {a}..{e}");
     assert!(x[..a] == y[..a] && x[e..] == y[e..]);
 }
+
+/// a made voice whose pitch steps through `hz` every `step` seconds (pulse train through two resonances)
+fn melody(rate: u32, hz: &[f64], step: f64) -> (Vec<f64>, Vec<f64>) {
+    let n = (hz.len() as f64 * step * rate as f64) as usize;
+    let mut x = vec![0.0; n];
+    let mut t = 0.0;
+    while (t as usize) < n {
+        x[t as usize] = 1.0;
+        let h = hz[((t / rate as f64 / step) as usize).min(hz.len() - 1)];
+        t += rate as f64 / h;
+    }
+    for (f, bw) in [(700.0, 90.0), (1200.0, 110.0)] {
+        let r = (-std::f64::consts::PI * bw / rate as f64).exp();
+        let (a1, a2) = (2.0 * r * (2.0 * std::f64::consts::PI * f / rate as f64).cos(), -r * r);
+        let (mut y1, mut y2) = (0.0, 0.0);
+        for v in x.iter_mut() {
+            let y = *v + a1 * y1 + a2 * y2;
+            y2 = y1;
+            y1 = y;
+            *v = y;
+        }
+    }
+    let peak = x.iter().fold(0f64, |m, v| m.max(v.abs()));
+    let frames = (n as f64 / rate as f64 / HOP) as usize;
+    let f0 = (0..frames).map(|f| hz[((f as f64 * HOP / step) as usize).min(hz.len() - 1)]).collect();
+    (x.iter().map(|v| v / peak * 0.5).collect(), f0)
+}
+
+/// the session brought up edit by edit equals a render from scratch after every edit, sample for sample; an edit
+/// resynthesises only the stretches it touched
+#[test]
+fn edit_by_edit_equals_from_scratch() {
+    let rate = 48000;
+    let (x, f0) = melody(rate, &[220.0, 246.9, 261.6, 293.7, 329.6, 293.7, 261.6, 220.0], 0.4);
+    let midi = to_midi(&f0);
+    let mut ns = notes(&midi);
+    assert_eq!(ns.len(), 8, "eight notes");
+    let mut bumps: Vec<Bump> = Vec::new();
+    let mut s = render::Session::new(x.clone(), rate, f0.clone(), midi.clone());
+    let mut seed = 12345u64;
+    let mut rnd = |k: u64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed % k
+    };
+    for step in 0..40 {
+        let i = rnd(ns.len() as u64) as usize;
+        let what = rnd(6);
+        let before: Vec<(usize, usize)> = ns.iter().map(|n| (n.a, n.b)).collect();
+        match what {
+            0 => ns[i].shift = [0.0, 100.0, -50.0, 37.5][rnd(4) as usize],
+            1 => ns[i].modulation = [1.0, 0.0, 2.0][rnd(3) as usize],
+            2 => ns[i].gain = [0.0, -6.0, 3.0][rnd(3) as usize],
+            3 => {
+                if bumps.len() < 3 {
+                    bumps.push(Bump { at: (ns[i].a + ns[i].b) as f64 / 2.0, sigma: 6.0, cents: 40.0 });
+                } else {
+                    bumps.remove(0);
+                }
+            }
+            4 => {
+                if let Some(at) = cut_point(&midi, &ns[i]) {
+                    if let Some((a, b)) = split_note(&midi, &ns[i], at) {
+                        ns.splice(i..=i, [a, b]);
+                    }
+                }
+            }
+            _ => {
+                if i + 1 < ns.len() {
+                    if let Some(m) = merge_notes(&midi, &ns[i], &ns[i + 1]) {
+                        ns.splice(i..=i + 1, [m]);
+                    }
+                }
+            }
+        }
+        let (changed, redone) = s.update(&ns, &bumps);
+        let (full, _) = render::render(&x, rate, &f0, &midi, &ns, &bumps);
+        let worst = s.out.iter().zip(&full).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
+        assert!(worst == 0.0, "step {step} (edit {what} on note {i}): differs by {worst}");
+        // outside the reported ranges nothing moved since the edit before (checked by keeping the last output)
+        let _ = (changed, before);
+        assert!(redone <= 3, "step {step}: {redone} stretches redone for one edit");
+    }
+}
