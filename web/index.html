@@ -1,0 +1,301 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>修音編輯器 P0</title>
+<style>
+  :root { --bg:#16151d; --panel:#211f2b; --fg:#ece8f6; --muted:#9a93b3; --grid:#2c2a38; --black:#1d1b26; --accent:#b9a6e8;
+          --orig:#e0525f; --corr:#5aa9ff; --up:90,169,255; --down:255,160,70; --sel:#ffd84a; --warn:#ff4d4d; }
+  :root[data-theme="light"] { --bg:#f6f4fb; --panel:#ffffff; --fg:#2a2440; --muted:#6a6480; --grid:#e3def0; --black:#ece8f5; --accent:#6a4fc0; }
+  @media (prefers-color-scheme: light) { :root:not([data-theme="dark"]) { --bg:#f6f4fb; --panel:#ffffff; --fg:#2a2440; --muted:#6a6480; --grid:#e3def0; --black:#ece8f5; --accent:#6a4fc0; } }
+  html, body { margin:0; height:100%; background:var(--bg); color:var(--fg); font:14px/1.4 system-ui, "Noto Sans TC", sans-serif; }
+  body { display:flex; flex-direction:column; }
+  header { display:flex; gap:10px; align-items:center; padding:8px 12px; background:var(--panel); flex-wrap:wrap; }
+  header b { font-weight:600; }
+  button { background:transparent; color:var(--fg); border:1px solid var(--muted); border-radius:6px; padding:4px 10px; cursor:pointer; font:inherit; }
+  button.on { border-color:var(--accent); color:var(--accent); }
+  #status { color:var(--muted); margin-left:auto; }
+  #wrap { flex:1; position:relative; min-height:0; }
+  canvas { position:absolute; inset:0; width:100%; height:100%; display:block; cursor:default; }
+  footer { padding:6px 12px; background:var(--panel); color:var(--muted); font-size:12px; display:flex; gap:16px; flex-wrap:wrap; }
+  kbd { border:1px solid var(--muted); border-radius:3px; padding:0 4px; font-size:11px; }
+</style>
+</head>
+<body>
+<header>
+  <b>修音編輯器 P0</b><span id="name"></span>
+  <button id="play">▶ 播放</button>
+  <button id="ab">聽：修正後</button>
+  <button id="snap" class="on">吸附：半音</button>
+  <button id="undo">復原</button><button id="redo">重做</button>
+  <button id="save">存檔</button>
+  <button id="export">匯出 WAV</button>
+  <span id="status">載入中…</span>
+</header>
+<div id="wrap"><canvas id="c"></canvas></div>
+<footer>
+  <span id="info">點音符選取，上下拖曳改音高</span>
+  <span><kbd>Space</kbd> 播放／暫停 <kbd>Enter</kbd> 停止回原位 <kbd>B</kbd> 原音／修正後 <kbd>R</kbd> 還原選取的音 <kbd>↑↓</kbd> 半音（<kbd>Alt</kbd> 5 cent） <kbd>←→</kbd> 上／下一個音 <kbd>Ctrl+Z</kbd>／<kbd>Ctrl+Shift+Z</kbd> <kbd>Alt</kbd>＋拖曳 不吸附　滾輪 上下捲、<kbd>Shift</kbd>＋滾輪 縮放音高、<kbd>Ctrl</kbd>＋滾輪 縮放時間、<kbd>Alt</kbd>＋滾輪 左右捲；中鍵或 <kbd>Ctrl</kbd>＋拖曳空白處 平移；點上方時間尺 移動播放位置</span>
+</footer>
+<script>
+"use strict";
+const HOPF = 0.01, RAMP = 3;                     // frames: the shift ramps over 30 ms at a note's ends (as pe/render.py)
+const NAMES = ['C','C#','D','D#','E','F','F#','G','G#','A','A#','B'];
+const cv = document.getElementById('c'), cx = cv.getContext('2d');
+const $ = id => document.getElementById(id);
+let P = null;                                    // the project from the server
+let orig = null, rend = null, actx = null;       // AudioBuffers
+let view = { t0: 0, pps: 120, top: 80, ppn: 18 };// seconds at the left edge, px per second, MIDI at the top, px per semitone
+let sel = new Set(), playhead = 0, playing = null, listenOrig = false, snapOn = true;
+let hist = [], fut = [], busy = 0;
+const cssVar = n => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
+
+function status(t) { $('status').textContent = t; }
+function rulerH() { return 22; }
+function W() { return cv.clientWidth; } function H() { return cv.clientHeight; }
+function x2t(x) { return view.t0 + x / view.pps; } function t2x(t) { return (t - view.t0) * view.pps; }
+function y2m(y) { return view.top - (y - rulerH()) / view.ppn; } function m2y(m) { return rulerH() + (view.top - m) * view.ppn; }
+
+function offsets() {                             // cents per frame from the notes' shifts (same shape as the renderer)
+  const off = new Float32Array(P.f0.length);
+  for (const n of P.notes) {
+    if (!n.shift) continue;
+    const a = n.a, b = Math.min(n.b, off.length), len = b - a, k = Math.min(RAMP, Math.floor(len / 2));
+    for (let i = a; i < b; i++) {
+      let s = 1;
+      if (k) { s = Math.min(s, (i - a + 1) / (k + 1)); s = Math.min(s, (b - i) / (k + 1)); }
+      off[i] += n.shift * s;
+    }
+  }
+  return off;
+}
+
+function draw() {
+  if (!P) return;
+  const dpr = devicePixelRatio || 1;
+  if (cv.width !== W() * dpr || cv.height !== H() * dpr) { cv.width = W() * dpr; cv.height = H() * dpr; }
+  cx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  cx.fillStyle = cssVar('--bg'); cx.fillRect(0, 0, W(), H());
+  // semitone lanes: black keys darker, C lines labelled
+  for (let m = Math.floor(y2m(H())); m <= Math.ceil(view.top); m++) {
+    const y = m2y(m + .5);
+    if ([1,3,6,8,10].includes(((m % 12) + 12) % 12)) { cx.fillStyle = cssVar('--black'); cx.fillRect(0, y, W(), view.ppn); }
+    cx.strokeStyle = cssVar('--grid'); cx.lineWidth = 1; cx.beginPath(); cx.moveTo(0, y); cx.lineTo(W(), y); cx.stroke();
+    if (m % 12 === 0) { cx.fillStyle = cssVar('--muted'); cx.font = '11px system-ui'; cx.fillText('C' + (m / 12 - 1), 4, m2y(m) + 4); }
+  }
+  // seconds
+  const step = view.pps > 200 ? 0.5 : view.pps > 60 ? 1 : view.pps > 20 ? 5 : 10;
+  cx.fillStyle = cssVar('--panel'); cx.fillRect(0, 0, W(), rulerH());
+  for (let t = Math.ceil(view.t0 / step) * step; t2x(t) < W(); t += step) {
+    const x = t2x(t); cx.strokeStyle = cssVar('--grid'); cx.beginPath(); cx.moveTo(x, rulerH()); cx.lineTo(x, H()); cx.stroke();
+    cx.fillStyle = cssVar('--muted'); cx.font = '11px system-ui';
+    cx.fillText(Math.floor(t / 60) + ':' + String((t % 60).toFixed(step < 1 ? 1 : 0)).padStart(step < 1 ? 4 : 2, '0'), x + 3, 15);
+  }
+  const fa = Math.max(0, Math.floor(x2t(0) / HOPF)), fb = Math.min(P.f0.length, Math.ceil(x2t(W()) / HOPF) + 1);
+  // notes
+  for (const n of P.notes) {
+    if (n.b < fa || n.a > fb) continue;
+    const x0 = t2x(n.a * HOPF), x1 = t2x(n.b * HOPF), m = n.pitch + n.shift / 100, y = m2y(m) - view.ppn * 0.4;
+    const k = Math.min(1, Math.abs(n.shift) / 100), base = n.shift >= 0 ? cssVar('--up') : cssVar('--down');
+    cx.fillStyle = n.shift ? `rgba(${base},${0.35 + 0.45 * k})` : 'rgba(150,140,180,0.35)';
+    cx.beginPath(); cx.roundRect(x0, y, Math.max(2, x1 - x0), view.ppn * 0.8, 4); cx.fill();
+    const cov = P.coverage[n.id];
+    if (sel.has(n.id) || (n.shift && cov !== undefined && cov < 0.8)) {
+      cx.strokeStyle = sel.has(n.id) ? cssVar('--sel') : cssVar('--warn'); cx.lineWidth = 2; cx.stroke();
+    }
+  }
+  // pitch curves: the take (red) and as moved (blue)
+  const off = offsets();
+  for (const [col, moved] of [[cssVar('--orig'), false], [cssVar('--corr'), true]]) {
+    cx.strokeStyle = col; cx.lineWidth = moved ? 2 : 1.2; cx.beginPath(); let pen = false;
+    for (let i = fa; i < fb; i++) {
+      const v = P.f0[i];
+      if (v === null) { pen = false; continue; }
+      if (moved && !off[i]) { pen = false; continue; }
+      const x = t2x(i * HOPF), y = m2y(v + (moved ? off[i] / 100 : 0));
+      if (pen) cx.lineTo(x, y); else cx.moveTo(x, y); pen = true;
+    }
+    cx.stroke();
+  }
+  // playhead
+  const ph = t2x(playing ? curTime() : playhead);
+  cx.strokeStyle = cssVar('--accent'); cx.lineWidth = 1.5; cx.beginPath(); cx.moveTo(ph, 0); cx.lineTo(ph, H()); cx.stroke();
+  if (drag && drag.box) { cx.strokeStyle = cssVar('--sel'); cx.lineWidth = 1; cx.setLineDash([4, 3]); cx.strokeRect(drag.x0, drag.y0, drag.x - drag.x0, drag.y - drag.y0); cx.setLineDash([]); }
+}
+
+function noteAt(x, y) {
+  const t = x2t(x), m = y2m(y);
+  for (const n of P.notes) {
+    if (t >= n.a * HOPF && t <= n.b * HOPF && Math.abs(m - (n.pitch + n.shift / 100)) <= 0.45) return n;
+  }
+  return null;
+}
+
+function info() {
+  if (sel.size === 0) { $('info').textContent = '點音符選取，上下拖曳改音高'; return; }
+  const ns = P.notes.filter(n => sel.has(n.id));
+  if (ns.length > 1) { $('info').textContent = `選取 ${ns.length} 個音`; return; }
+  const n = ns[0], m = n.pitch + n.shift / 100, near = Math.round(m), c = Math.round((m - near) * 100);
+  const cov = P.coverage[n.id];
+  $('info').textContent = `${NAMES[((near % 12) + 12) % 12]}${Math.floor(near / 12) - 1} ${c >= 0 ? '+' : ''}${c} cent｜原唱 ${NAMES[((Math.round(n.pitch) % 12) + 12) % 12]}${Math.floor(Math.round(n.pitch) / 12) - 1} ${Math.round((n.pitch - Math.round(n.pitch)) * 100)} cent｜移動 ${n.shift >= 0 ? '+' : ''}${n.shift} cent｜${(n.a * HOPF).toFixed(2)}–${(n.b * HOPF).toFixed(2)} s` + (cov !== undefined && cov < 0.8 ? `｜注意：這個音只有 ${Math.round(cov * 100)}% 找得到週期，移動可能聽不出來` : '');
+}
+
+// ---- edits: a snapshot of every note's shift, sent to the server, rendered, patched into the render buffer
+function snapshot() { return P.notes.map(n => n.shift); }
+function restore(s) { P.notes.forEach((n, i) => n.shift = s[i]); }
+function commit(before) {
+  const after = snapshot();
+  if (before.every((v, i) => v === after[i])) return;
+  hist.push(before); if (hist.length > 500) hist.shift(); fut = [];
+  send(before);
+}
+async function send(before) {
+  const items = P.notes.filter((n, i) => n.shift !== before[i]).map(n => ({ id: n.id, shift: n.shift }));
+  if (!items.length) return;
+  busy++; status('渲染中…（播放仍用上一次的結果）');
+  const r = await (await fetch('/api/notes', { method: 'POST', body: JSON.stringify({ notes: items }) })).json();
+  Object.assign(P.coverage, r.coverage);
+  for (const [s, e] of r.changed) {
+    const pcm = new Int16Array(await (await fetch(`/api/audio?which=render&s=${s}&e=${e}`)).arrayBuffer());
+    const ch = rend.getChannelData(0);
+    for (let i = 0; i < pcm.length; i++) ch[s + i] = pcm[i] / 32768;
+  }
+  busy--;
+  status(busy ? '渲染中…' : `完成（${r.changed.length} 段重算）`);
+  if (playing && !listenOrig) { const t = curTime(); stop(); play(t); }
+  draw(); info();
+}
+function undo() { if (!hist.length) return; const now = snapshot(); fut.push(now); restore(hist.pop()); send(now); draw(); info(); }
+function redo() { if (!fut.length) return; const now = snapshot(); hist.push(now); restore(fut.pop()); send(now); draw(); info(); }
+
+// ---- playback
+function curTime() { return playing ? playing.from + (actx.currentTime - playing.at) : playhead; }
+function play(from) {
+  if (!actx) actx = new AudioContext();
+  const src = actx.createBufferSource(); src.buffer = listenOrig ? orig : rend; src.connect(actx.destination);
+  const t = Math.max(0, Math.min(from ?? playhead, src.buffer.duration));
+  src.start(0, t); playing = { src, from: t, at: actx.currentTime, start: t };
+  src.onended = () => { if (playing && playing.src === src) { playhead = curTime(); playing = null; $('play').textContent = '▶ 播放'; } };
+  $('play').textContent = '❚❚ 暫停'; tick();
+}
+function stop() { if (playing) { const p = playing; playing = null; p.src.onended = null; p.src.stop(); } $('play').textContent = '▶ 播放'; }
+function tick() {
+  if (!playing) { draw(); return; }
+  const t = curTime();
+  if (t2x(t) > W() * 0.85) view.t0 = t - (W() * 0.15) / view.pps;   // follow the playhead
+  draw(); requestAnimationFrame(tick);
+}
+
+// ---- mouse
+let drag = null;
+cv.addEventListener('mousedown', e => {
+  const r = cv.getBoundingClientRect(), x = e.clientX - r.left, y = e.clientY - r.top;
+  if (y < rulerH()) { const was = !!playing; stop(); playhead = Math.max(0, x2t(x)); if (was) play(); draw(); return; }
+  const n = noteAt(x, y);
+  if (e.button === 1 || (e.ctrlKey && !n)) { drag = { pan: true, x, y, t0: view.t0, top: view.top }; return; }
+  if (n) {
+    if (e.shiftKey || e.ctrlKey) { sel.has(n.id) ? sel.delete(n.id) : sel.add(n.id); }
+    else if (!sel.has(n.id)) { sel = new Set([n.id]); }
+    drag = { note: n, y0: y, before: snapshot(), start: new Map(P.notes.filter(m => sel.has(m.id)).map(m => [m.id, m.shift])) };
+  } else {
+    if (!e.shiftKey) sel = new Set();
+    drag = { box: true, x0: x, y0: y, x, y };
+  }
+  info(); draw();
+});
+window.addEventListener('mousemove', e => {
+  if (!drag) return;
+  const r = cv.getBoundingClientRect(), x = e.clientX - r.left, y = e.clientY - r.top;
+  if (drag.pan) { view.t0 = Math.max(0, drag.t0 - (x - drag.x) / view.pps); view.top = drag.top + (y - drag.y) / view.ppn; draw(); return; }
+  if (drag.box) { drag.x = x; drag.y = y; draw(); return; }
+  const n = drag.note, dm = (drag.y0 - y) / view.ppn;           // semitones dragged
+  let d = dm * 100;                                               // cents, for the grabbed note
+  if (snapOn && !e.altKey) {                                      // the grabbed note lands on a semitone
+    const target = Math.round(n.pitch + (drag.start.get(n.id) + d) / 100);
+    d = (target - n.pitch) * 100 - drag.start.get(n.id);
+  }
+  for (const m of P.notes) if (sel.has(m.id)) m.shift = Math.round((drag.start.get(m.id) + d) * 10) / 10;
+  info(); draw();
+});
+window.addEventListener('mouseup', () => {
+  if (!drag) return;
+  if (drag.box) {
+    const t0 = x2t(Math.min(drag.x0, drag.x)), t1 = x2t(Math.max(drag.x0, drag.x)), m0 = y2m(Math.max(drag.y0, drag.y)), m1 = y2m(Math.min(drag.y0, drag.y));
+    for (const n of P.notes) { const m = n.pitch + n.shift / 100; if (n.b * HOPF >= t0 && n.a * HOPF <= t1 && m >= m0 && m <= m1) sel.add(n.id); }
+  } else if (drag.note) commit(drag.before);
+  drag = null; info(); draw();
+});
+cv.addEventListener('wheel', e => {
+  e.preventDefault();
+  const r = cv.getBoundingClientRect(), x = e.clientX - r.left, y = e.clientY - r.top;
+  if (e.ctrlKey) { const t = x2t(x); view.pps = Math.min(2000, Math.max(5, view.pps * Math.exp(-e.deltaY * 0.0015))); view.t0 = Math.max(0, t - x / view.pps); }
+  else if (e.shiftKey) { const m = y2m(y); view.ppn = Math.min(60, Math.max(4, view.ppn * Math.exp(-e.deltaY * 0.0015))); view.top = m + (y - rulerH()) / view.ppn; }
+  else if (e.altKey || Math.abs(e.deltaX) > Math.abs(e.deltaY)) { view.t0 = Math.max(0, view.t0 + (e.altKey ? e.deltaY : e.deltaX) / view.pps); }
+  else { view.top -= e.deltaY / view.ppn / 3; }
+  draw();
+}, { passive: false });
+
+// ---- keys
+window.addEventListener('keydown', e => {
+  if (!P) return;
+  const k = e.key;
+  if (k === ' ') { e.preventDefault(); playing ? (playhead = curTime(), stop()) : play(); draw(); return; }
+  if (k === 'Enter') { const p = playing ? playing.start : playhead; stop(); playhead = p; draw(); return; }
+  if (k.toLowerCase() === 'b') { toggleAB(); return; }
+  if ((e.ctrlKey || e.metaKey) && k.toLowerCase() === 'z') { e.preventDefault(); e.shiftKey ? redo() : undo(); return; }
+  if ((e.ctrlKey || e.metaKey) && k.toLowerCase() === 'y') { e.preventDefault(); redo(); return; }
+  if ((e.ctrlKey || e.metaKey) && k.toLowerCase() === 's') { e.preventDefault(); save(); return; }
+  if ((e.ctrlKey || e.metaKey) && k.toLowerCase() === 'a') { e.preventDefault(); sel = new Set(P.notes.map(n => n.id)); info(); draw(); return; }
+  if (k === 'Escape') { sel = new Set(); info(); draw(); return; }
+  if (k.toLowerCase() === 'r' && sel.size) { const b = snapshot(); for (const n of P.notes) if (sel.has(n.id)) n.shift = 0; commit(b); draw(); info(); return; }
+  if ((k === 'ArrowUp' || k === 'ArrowDown') && sel.size) {
+    e.preventDefault(); const b = snapshot(), dir = k === 'ArrowUp' ? 1 : -1;
+    for (const n of P.notes) if (sel.has(n.id)) {
+      if (e.altKey) n.shift = Math.round((n.shift + 5 * dir) * 10) / 10;
+      else { const m = n.pitch + n.shift / 100, target = dir > 0 ? Math.floor(m + 1e-6) + 1 : Math.ceil(m - 1e-6) - 1; n.shift = Math.round((target - n.pitch) * 1000) / 10; }
+    }
+    commit(b); draw(); info(); return;
+  }
+  if ((k === 'ArrowLeft' || k === 'ArrowRight') && P.notes.length) {
+    e.preventDefault(); const ids = [...sel]; const cur = ids.length ? P.notes.findIndex(n => n.id === ids[ids.length - 1]) : P.notes.findIndex(n => n.a * HOPF >= playhead) - 1;
+    const i = Math.max(0, Math.min(P.notes.length - 1, cur + (k === 'ArrowRight' ? 1 : -1))), n = P.notes[i];
+    sel = e.shiftKey ? new Set([...sel, n.id]) : new Set([n.id]);
+    const x0 = t2x(n.a * HOPF), x1 = t2x(n.b * HOPF);
+    if (x0 < 0 || x1 > W()) view.t0 = Math.max(0, n.a * HOPF - W() * 0.3 / view.pps);
+    const y = m2y(n.pitch + n.shift / 100); if (y < rulerH() || y > H()) view.top = n.pitch + n.shift / 100 + (H() - rulerH()) / 2 / view.ppn;
+    info(); draw(); return;
+  }
+});
+function toggleAB() {
+  listenOrig = !listenOrig; $('ab').textContent = listenOrig ? '聽：原音' : '聽：修正後'; $('ab').classList.toggle('on', listenOrig);
+  if (playing) { const t = curTime(); stop(); play(t); }
+}
+async function save() { await fetch('/api/save', { method: 'POST', body: '{}' }); status('已存檔'); }
+$('play').onclick = () => { playing ? (playhead = curTime(), stop()) : play(); draw(); };
+$('ab').onclick = toggleAB;
+$('snap').onclick = () => { snapOn = !snapOn; $('snap').textContent = snapOn ? '吸附：半音' : '吸附：關'; $('snap').classList.toggle('on', snapOn); };
+$('undo').onclick = undo; $('redo').onclick = redo; $('save').onclick = save;
+$('export').onclick = () => { location.href = '/api/export'; };
+window.addEventListener('resize', draw);
+
+(async () => {
+  P = await (await fetch('/api/project')).json();
+  $('name').textContent = `${P.name}｜${P.notes.length} 個音｜${P.rate} Hz`;
+  status('下載音訊…');
+  actx = new AudioContext({ sampleRate: P.rate });
+  const load = async which => {
+    const pcm = new Int16Array(await (await fetch(`/api/audio?which=${which}`)).arrayBuffer());
+    const b = actx.createBuffer(1, pcm.length, P.rate), ch = b.getChannelData(0);
+    for (let i = 0; i < pcm.length; i++) ch[i] = pcm[i] / 32768;
+    return b;
+  };
+  [orig, rend] = await Promise.all([load('orig'), load('render')]);
+  const first = P.notes[0]; view.t0 = Math.max(0, first.a * HOPF - 1);
+  const ms = P.notes.map(n => n.pitch); view.top = Math.max(...ms) + 4;
+  view.ppn = Math.max(8, Math.min(30, (H() - rulerH()) / (Math.max(...ms) - Math.min(...ms) + 8)));
+  status('就緒'); draw();
+})();
+</script>
+</body>
+</html>
