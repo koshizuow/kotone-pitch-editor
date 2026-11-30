@@ -7,10 +7,11 @@
 //! PE_DEMO=SECONDS: the note there up a semitone and selected (both for the tests).
 //! Tools: 1 pitch, 2 vibrato, 3 drift, 4 gain, 5 scissors, 6 push (a soft, Gaussian push on the pitch: drag on the
 //! curve; [ and ] its width; Delete removes the selected one). Look: direction C (near black, the notes as contours).
+mod audio;
+
 use eframe::egui::{self, Color32, Key, Pos2, Rect, Sense, Stroke, Vec2};
 use pitch_core::*;
 use std::collections::BTreeSet;
-use std::io::Write;
 use std::sync::mpsc;
 
 const BG: Color32 = Color32::from_rgb(0x0c, 0x0d, 0x10);
@@ -49,10 +50,9 @@ struct Take {
     env: Vec<f32>,
 }
 
+/// playing, from where it started (Enter goes back there)
 struct Play {
-    child: std::process::Child,
     from: f64,
-    at: std::time::Instant,
 }
 
 struct Drag {
@@ -95,6 +95,11 @@ struct App {
     area: Rect,
     playhead: f64,
     play: Option<Play>,
+    /// the audio output, opened at the first play (none in the tests)
+    player: Option<audio::Player>,
+    /// the take and the render as the player reads them
+    take32: std::sync::Arc<Vec<f32>>,
+    rend32: std::sync::Arc<Vec<f32>>,
     drag: Option<Drag>,
     status: String,
     shot: Option<(String, u32)>,
@@ -200,6 +205,9 @@ impl App {
             area: Rect::NOTHING,
             playhead: 0.0,
             play: None,
+            player: None,
+            take32: Default::default(),
+            rend32: Default::default(),
             drag: None,
             status: "分析中…".into(),
             shot: std::env::var("PE_SHOT").ok().map(|p| (p, 0)),
@@ -210,11 +218,12 @@ impl App {
         let Some(t) = &self.take else { return };
         let started = std::time::Instant::now();
         let (y, changed) = render::render(&t.x, t.rate, &t.f0, &t.midi, &self.notes, &self.bumps);
+        self.rend32 = std::sync::Arc::new(y.iter().map(|v| *v as f32).collect());
         self.rendered = y;
         self.status = format!("渲染完成（{} 段，{:.0} ms）", changed.len(), started.elapsed().as_secs_f64() * 1000.0);
-        if self.play.is_some() && !self.listen_take {
-            let at = self.now();
-            self.start(at);
+        // playing on, with the new render from the same place
+        if let (Some(_), Some(p), false) = (&self.play, &self.player, self.listen_take) {
+            p.swap(self.rend32.clone());
         }
     }
 
@@ -300,39 +309,38 @@ impl App {
     }
 
     fn now(&self) -> f64 {
-        self.play.as_ref().map_or(self.playhead, |p| p.from + p.at.elapsed().as_secs_f64())
+        match (&self.play, &self.player) {
+            (Some(_), Some(p)) => p.state().1,
+            _ => self.playhead,
+        }
     }
 
     fn stop(&mut self) {
-        if let Some(mut p) = self.play.take() {
-            let _ = p.child.kill();
-            let _ = p.child.wait();
+        if let Some(p) = &self.player {
+            p.stop();
         }
+        self.play = None;
     }
 
-    /// play from `from` seconds: the samples piped to aplay (float32 mono at the take's rate)
+    /// play from `from` seconds (the take or the render, as B says)
     fn start(&mut self, from: f64) {
-        self.stop();
         let Some(t) = &self.take else { return };
-        let src = if self.listen_take { &t.x } else { &self.rendered };
-        let s = ((from * t.rate as f64) as usize).min(src.len());
-        let bytes: Vec<u8> = src[s..].iter().flat_map(|v| (*v as f32).to_le_bytes()).collect();
-        let child = std::process::Command::new("aplay")
-            .args(["-q", "-t", "raw", "-f", "FLOAT_LE", "-c", "1", "-r", &t.rate.to_string(), "-"])
-            .stdin(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
-            .spawn();
-        match child {
-            Ok(mut c) => {
-                if let Some(mut stdin) = c.stdin.take() {
-                    std::thread::spawn(move || {
-                        let _ = stdin.write_all(&bytes);
-                    });
+        let rate = t.rate;
+        if self.player.is_none() {
+            match audio::Player::new() {
+                Ok(p) => {
+                    self.status = format!("輸出：{}（{} Hz）", p.device_name, p.device_rate);
+                    self.player = Some(p);
                 }
-                self.play = Some(Play { child: c, from, at: std::time::Instant::now() });
+                Err(e) => {
+                    self.status = format!("無法播放：{e}");
+                    return;
+                }
             }
-            Err(e) => self.status = format!("無法播放（aplay：{e}）"),
         }
+        let buf = if self.listen_take { self.take32.clone() } else { self.rend32.clone() };
+        self.player.as_ref().unwrap().play(buf, rate, from);
+        self.play = Some(Play { from });
     }
 
     fn note_at(&self, t: f64, m: f64) -> Option<usize> {
@@ -816,6 +824,8 @@ impl eframe::App for App {
                     Ok(t) => {
                         self.notes = notes(&t.midi);
                         self.rendered = t.x.clone();
+                        self.take32 = std::sync::Arc::new(t.x.iter().map(|v| *v as f32).collect());
+                        self.rend32 = self.take32.clone();
                         if let Some(first) = self.notes.first() {
                             self.t0 = (first.a as f64 * HOP - 1.0).max(0.0);
                             let (lo, hi) = self.notes.iter().fold((f64::MAX, f64::MIN), |(l, h), n| (l.min(n.pitch), h.max(n.pitch)));
@@ -852,9 +862,10 @@ impl eframe::App for App {
         if ctx.memory(|m| m.focused().is_none()) {
             self.keys(ctx);
         }
-        if let Some(p) = &mut self.play {
-            if matches!(p.child.try_wait(), Ok(Some(_))) {
-                self.playhead = self.now();
+        if self.play.is_some() {
+            let (playing, at) = self.player.as_ref().map_or((false, self.playhead), |p| p.state());
+            if !playing {
+                self.playhead = at;
                 self.play = None;
             } else {
                 let now = self.now();

@@ -10,6 +10,7 @@ pitch-track = { path = "../track" }
 hound = "3"
 serde_json = "1"
 eframe = "0.37.0"
+cpal = "0.18.2"
 
 [dev-dependencies]
 egui_kittest = { version = "0.37", features = ["eframe"] }
