@@ -1,0 +1,12 @@
+[package]
+name = "pitch-track"
+version = "0.1.0"
+edition = "2021"
+description = "The pitch editor's pitch tracker: audio to f0 with RMVPE (ncnn), the front end and decoding in Rust"
+
+[dependencies]
+rustfft = "6"
+hound = "3"
+
+[build-dependencies]
+cc = "1"

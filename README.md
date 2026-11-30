@@ -36,3 +36,7 @@ gain per sample), no audio I/O or window. `cargo test` compares it with the Pyth
 (`tests/export_golden.py PROJECT_DIR core/tests/golden/lead.json`; the golden file is derived from a private recording
 and is not in the repository: without it that test is skipped).
 Next: PSOLA and the pitch tracker in Rust, then the native editor, then the VST3 + ARA plug-in.
+
+`track/` (crate `pitch-track`): audio to f0 with RMVPE; the resampler, log mel and decoding in Rust, the network
+through ncnn (`NCNN_DIR`, an install prefix; models: `rmvpe.ncnn.param/.bin` from `tools/export_rmvpe_ncnn.py`).
+`pe-f0 TAKE.wav MODEL_DIR OUT.f64 [THREADS]`, checked with `tests/compare_f0.py OUT.f64 PROTOTYPE_f0.npy`.

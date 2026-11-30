@@ -1,0 +1,22 @@
+//! ncnn from NCNN_DIR (an install prefix: include/ncnn, lib/) and the small C++ shim that runs the network. A shared
+//! ncnn (libncnn.so) is linked with an rpath (development); a static one (libncnn.a) goes into the program.
+fn main() {
+    println!("cargo:rerun-if-changed=src/shim.cpp");
+    println!("cargo:rerun-if-env-changed=NCNN_DIR");
+    let dir = std::path::PathBuf::from(std::env::var("NCNN_DIR").expect("set NCNN_DIR to ncnn's install prefix"));
+    let lib = dir.join("lib");
+    cc::Build::new().cpp(true).file("src/shim.cpp").include(dir.join("include/ncnn")).flag_if_supported("-std=c++17").compile("pe_ncnn_shim");
+    println!("cargo:rustc-link-search=native={}", lib.display());
+    if lib.join("libncnn.a").exists() {
+        println!("cargo:rustc-link-lib=static=ncnn");
+        for g in ["glslang", "glslang-default-resource-limits", "MachineIndependent", "OSDependent", "GenericCodeGen", "SPIRV"] {
+            if lib.join(format!("lib{g}.a")).exists() {
+                println!("cargo:rustc-link-lib=static={g}");
+            }
+        }
+    } else {
+        println!("cargo:rustc-link-lib=dylib=ncnn");
+        println!("cargo:rustc-link-arg=-Wl,-rpath,{}", lib.display());
+    }
+    println!("cargo:rustc-link-lib=stdc++");
+}
