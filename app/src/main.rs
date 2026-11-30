@@ -86,6 +86,13 @@ struct App {
     /// a bump being dragged: the bumps before, where the mouse went down, the bump's cents and place then, and
     /// whether it was made by this drag (then only its height follows the mouse)
     bump_drag: Option<(Vec<Bump>, Pos2, f64, f64, bool)>,
+    /// a selection box being dragged from here
+    box_from: Option<Pos2>,
+    /// the take's path (the project is saved beside it) and whether there are unsaved edits
+    path: String,
+    dirty: bool,
+    /// where the roll's note area was drawn last (the tests aim the mouse with it)
+    area: Rect,
     playhead: f64,
     play: Option<Play>,
     drag: Option<Drag>,
@@ -187,6 +194,10 @@ impl App {
             sel_bump: None,
             bump_sigma: 8.0,
             bump_drag: None,
+            box_from: None,
+            path: path.clone(),
+            dirty: false,
+            area: Rect::NOTHING,
             playhead: 0.0,
             play: None,
             drag: None,
@@ -212,6 +223,7 @@ impl App {
         if before == self.notes {
             return;
         }
+        self.dirty = true;
         self.undo.push((before, self.bumps.clone()));
         if self.undo.len() > 500 {
             self.undo.remove(0);
@@ -225,9 +237,66 @@ impl App {
         if before == self.bumps {
             return;
         }
+        self.dirty = true;
         self.undo.push((self.notes.clone(), before));
         self.redo.clear();
         self.render();
+    }
+
+    fn project_file(&self) -> String {
+        format!("{}.pe.json", self.path)
+    }
+
+    /// the notes and bumps as JSON beside the take (TAKE.wav.pe.json)
+    fn save(&mut self) {
+        let notes: Vec<String> = self.notes.iter().map(|n| format!("{{\"a\":{},\"b\":{},\"pitch\":{},\"shift\":{},\"mod\":{},\"drift\":{},\"gain\":{}}}", n.a, n.b, n.pitch, n.shift, n.modulation, n.drift, n.gain)).collect();
+        let bumps: Vec<String> = self.bumps.iter().map(|b| format!("{{\"at\":{},\"sigma\":{},\"cents\":{}}}", b.at, b.sigma, b.cents)).collect();
+        let text = format!("{{\"version\":1,\"notes\":[\n{}\n],\"bumps\":[{}]}}\n", notes.join(",\n"), bumps.join(","));
+        match std::fs::write(self.project_file(), text) {
+            Ok(()) => {
+                self.dirty = false;
+                self.status = "已存檔".into();
+            }
+            Err(e) => self.status = format!("存檔失敗：{e}"),
+        }
+    }
+
+    /// the saved project, if there is one and it reads
+    fn load_project(&mut self) -> bool {
+        let Ok(text) = std::fs::read_to_string(self.project_file()) else { return false };
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else { return false };
+        let num = |o: &serde_json::Value, k: &str| o[k].as_f64();
+        let notes: Option<Vec<Note>> = v["notes"].as_array().map(|a| {
+            a.iter()
+                .filter_map(|o| Some(Note { a: o["a"].as_u64()? as usize, b: o["b"].as_u64()? as usize, pitch: num(o, "pitch")?, shift: num(o, "shift")?, modulation: num(o, "mod")?, drift: num(o, "drift")?, gain: num(o, "gain")? }))
+                .collect()
+        });
+        let frames = self.take.as_ref().map_or(0, |t| t.f0.len());
+        match notes {
+            Some(n) if !n.is_empty() && n.iter().all(|x| x.a < x.b && x.b <= frames) => {
+                self.notes = n;
+                self.bumps = v["bumps"].as_array().map(|a| a.iter().filter_map(|o| Some(Bump { at: num(o, "at")?, sigma: num(o, "sigma")?, cents: num(o, "cents")? })).collect()).unwrap_or_default();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// the render as a 24-bit WAV at the take's rate, beside the take (TAKE_edited.wav)
+    fn export(&mut self) {
+        let Some(t) = &self.take else { return };
+        let out = format!("{}_edited.wav", self.path.trim_end_matches(".wav").trim_end_matches(".WAV"));
+        let spec = hound::WavSpec { channels: 1, sample_rate: t.rate, bits_per_sample: 24, sample_format: hound::SampleFormat::Int };
+        let res = hound::WavWriter::create(&out, spec).and_then(|mut w| {
+            for v in &self.rendered {
+                w.write_sample((v.clamp(-1.0, 1.0) * 8388607.0).round() as i32)?;
+            }
+            w.finalize()
+        });
+        self.status = match res {
+            Ok(()) => format!("已匯出 {out}"),
+            Err(e) => format!("匯出失敗：{e}"),
+        };
     }
 
     fn now(&self) -> f64 {
@@ -316,7 +385,7 @@ impl App {
         self.commit(before);
     }
 
-    /// each selected note joined with the next when they touch
+    /// the selected notes joined where they touch (a single selected note: with the next one)
     fn merge(&mut self) {
         let Some(t) = &self.take else { return };
         let before = self.notes.clone();
@@ -334,7 +403,8 @@ impl App {
             if self.sel.contains(&i) {
                 sel.insert(out.len() - 1);
             }
-            join = self.sel.contains(&i);
+            // one note selected: with the next; several: the selected ones with each other
+            join = self.sel.contains(&i) && (self.sel.len() == 1 || self.sel.contains(&(i + 1)));
         }
         self.notes = out;
         self.sel = sel;
@@ -344,7 +414,7 @@ impl App {
     fn keys(&mut self, ctx: &egui::Context) {
         let (mut pressed, mods) = (Vec::new(), ctx.input(|i| i.modifiers));
         ctx.input(|i| {
-            for k in [Key::Space, Key::Enter, Key::B, Key::R, Key::X, Key::J, Key::Z, Key::Y, Key::A, Key::Escape, Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6, Key::Delete, Key::Backspace, Key::OpenBracket, Key::CloseBracket, Key::ArrowUp, Key::ArrowDown, Key::ArrowLeft, Key::ArrowRight] {
+            for k in [Key::Space, Key::Enter, Key::B, Key::R, Key::S, Key::E, Key::X, Key::J, Key::Z, Key::Y, Key::A, Key::Escape, Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6, Key::Delete, Key::Backspace, Key::OpenBracket, Key::CloseBracket, Key::ArrowUp, Key::ArrowDown, Key::ArrowLeft, Key::ArrowRight] {
                 if i.key_pressed(k) {
                     pressed.push(k);
                 }
@@ -373,6 +443,8 @@ impl App {
                         self.start(at);
                     }
                 }
+                Key::S if mods.command => self.save(),
+                Key::E if mods.command => self.export(),
                 Key::Num1 => self.tool = Tool::Pitch,
                 Key::Num2 => self.tool = Tool::Vibrato,
                 Key::Num3 => self.tool = Tool::Drift,
@@ -471,6 +543,7 @@ impl App {
             return;
         };
         let area = Rect::from_min_max(Pos2::new(r.left() + KEYS, r.top() + RULER), r.max);
+        self.area = area;
         let (t0, pps, top, ppn) = (self.t0, self.pps, self.top, self.ppn);
         let x_of = |f: f64| area.left() + ((f * HOP - t0) * pps) as f32;
         let y_of = |m: f64| area.top() + ((top - m) * ppn) as f32;
@@ -592,7 +665,10 @@ impl App {
             let f = (t_of(c.x) / HOP).round();
             f >= 0.0 && (f as usize) < n_frames && t.midi[f as usize].is_finite()
         });
-        if let (true, Some(c)) = (resp.clicked() || resp.drag_started(), pos) {
+        // a drag counts from where the button went down (egui starts it only after a few pixels: counting from there
+        // lost that distance)
+        let pos_down = if resp.drag_started() { ui.input(|i| i.pointer.press_origin()).or(pos) } else { pos };
+        if let (true, Some(c)) = (resp.clicked() || resp.drag_started(), pos_down) {
             if c.y < area.top() {
                 let playing = self.play.is_some();
                 self.stop();
@@ -645,15 +721,20 @@ impl App {
                         }
                     }
                     None => {
-                        if resp.clicked() && !mods.shift {
+                        if !mods.shift && !mods.command {
                             self.sel.clear();
+                        }
+                        if resp.drag_started() && !mods.command && self.tool != Tool::Scissors {
+                            self.box_from = Some(c);
                         }
                     }
                 }
             }
         }
         if resp.double_clicked() && !matches!(self.tool, Tool::Pitch | Tool::Scissors | Tool::Push) {
-            if let Some(i) = pos.and_then(|c| self.note_at(t_of(c.x), m_of(c.y))) {
+            // (the button is up again when the second click counts: the last place the mouse was)
+            let where_ = pos.or(ui.input(|i| i.pointer.latest_pos()));
+            if let Some(i) = where_.and_then(|c| self.note_at(t_of(c.x), m_of(c.y))) {
                 let before = self.notes.clone();
                 let to = if self.tool == Tool::Gain { 0.0 } else if App::value(&self.notes[i], self.tool) == 0.0 { 1.0 } else { 0.0 };
                 for k in self.sel.clone() {
@@ -695,7 +776,21 @@ impl App {
                 self.bumps[i].at = (at0 + (c.x - c0.x) as f64 / self.pps / HOP).clamp(0.0, frames - 1.0);
             }
         }
+        if let (Some(a), Some(c)) = (self.box_from, pos) {
+            p.rect_stroke(Rect::from_two_pos(a, c), 0.0, Stroke::new(1.0, SEL), egui::StrokeKind::Inside);
+            if resp.drag_stopped() {
+                let (ta, tb) = (t_of(a.x.min(c.x)), t_of(a.x.max(c.x)));
+                let (ma, mb) = (m_of(a.y.max(c.y)), m_of(a.y.min(c.y)));
+                for (i, n) in self.notes.iter().enumerate() {
+                    let m = n.pitch + n.shift / 100.0;
+                    if n.b as f64 * HOP >= ta && n.a as f64 * HOP <= tb && m >= ma && m <= mb {
+                        self.sel.insert(i);
+                    }
+                }
+            }
+        }
         if resp.drag_stopped() {
+            self.box_from = None;
             if let Some(d) = self.drag.take() {
                 self.commit(d.before);
             }
@@ -729,6 +824,10 @@ impl eframe::App for App {
                         }
                         self.status = format!("就緒：{} 個音", self.notes.len());
                         self.take = Some(t);
+                        if self.load_project() {
+                            self.render();
+                            self.status = format!("就緒：{} 個音（讀入存檔）", self.notes.len());
+                        }
                         // PE_DEMO=seconds: that note up a semitone and selected, the view on it (for screenshots)
                         if let Some(at) = std::env::var("PE_DEMO").ok().and_then(|v| v.parse::<f64>().ok()) {
                             if let Some(i) = self.notes.iter().position(|n| (n.a as f64 * HOP..n.b as f64 * HOP).contains(&at)) {
@@ -793,6 +892,12 @@ impl eframe::App for App {
                     }
                 }
                 ui.toggle_value(&mut self.snap, "吸附：半音");
+                if ui.button(if self.dirty { "存檔 ●" } else { "存檔" }).clicked() {
+                    self.save();
+                }
+                if ui.button("匯出").clicked() {
+                    self.export();
+                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label(egui::RichText::new(&self.status).color(MUTED));
                 });
@@ -870,4 +975,196 @@ fn main() -> eframe::Result {
     let path = a[1].clone();
     let opt = eframe::NativeOptions { viewport: egui::ViewportBuilder::default().with_inner_size([1280.0, 720.0]).with_title("修音編輯器"), ..Default::default() };
     eframe::run_native("pitch-editor", opt, Box::new(move |cc| Ok(Box::new(App::new(cc, path, models)))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::Modifiers;
+    use egui_kittest::Harness;
+
+    /// a made take in a temporary folder (4 s at 48 kHz: A3 from 0.5 s to 1.5 s, C4 to 2.5 s, five harmonics) with its
+    /// f0 in the cache folder, so the app opens it without the network
+    fn take(dir: &std::path::Path) -> String {
+        let rate = 48000u32;
+        let hz = |f: usize| if (50..150).contains(&f) { 220.0 } else if (150..250).contains(&f) { 261.6256 } else { 0.0 };
+        let mut phase = 0f64;
+        let x: Vec<f32> = (0..4 * rate as usize)
+            .map(|i| {
+                let f = hz(i / 480);
+                phase += 2.0 * std::f64::consts::PI * f / rate as f64;
+                if f > 0.0 { (1..=5).map(|k| (phase * k as f64).sin() / k as f64).sum::<f64>() as f32 * 0.2 } else { 0.0 }
+            })
+            .collect();
+        let path = dir.join("made.wav");
+        let mut w = hound::WavWriter::create(&path, hound::WavSpec { channels: 1, sample_rate: rate, bits_per_sample: 32, sample_format: hound::SampleFormat::Float }).unwrap();
+        x.iter().for_each(|v| w.write_sample(*v).unwrap());
+        w.finalize().unwrap();
+        let cache = dir.join("cache/pitch-editor");
+        std::fs::create_dir_all(&cache).unwrap();
+        let f0: Vec<u8> = (0..400).flat_map(|f| (hz(f) as f64).to_le_bytes()).collect();
+        std::fs::write(cache.join(format!("made-{}-{rate}.f64", x.len())), f0).unwrap();
+        std::env::set_var("XDG_CACHE_HOME", dir.join("cache"));
+        path.to_string_lossy().into()
+    }
+
+    fn open<'a>(path: &str) -> Harness<'a, App> {
+        let p = path.to_string();
+        // a step is a frame of a 60 Hz screen (the harness's own quarter second makes two clicks never a double click)
+        let mut h = Harness::builder().with_step_dt(1.0 / 60.0).build_eframe(move |cc| App::new(cc, p, "no-models".into()));
+        h.set_size(Vec2::new(1280.0, 720.0));
+        for _ in 0..500 {
+            h.step();
+            if h.state().take.is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(h.state().take.is_some(), "the take did not load: {}", h.state().status);
+        h.run_steps(3);
+        h
+    }
+
+    /// where note `i` is on the screen (its middle)
+    fn at(h: &Harness<App>, i: usize) -> Pos2 {
+        let a = h.state();
+        let n = &a.notes[i];
+        Pos2::new(a.area.left() + (((n.a + n.b) as f64 / 2.0 * HOP - a.t0) * a.pps) as f32, a.area.top() + ((a.top - (n.pitch + n.shift / 100.0)) * a.ppn) as f32)
+    }
+
+    fn drag(h: &mut Harness<App>, from: Pos2, to: Pos2) {
+        h.hover_at(from);
+        h.step();
+        h.drag_at(from);
+        h.step();
+        for k in 1..=8 {
+            h.hover_at(from + (to - from) * (k as f32 / 8.0));
+            h.step();
+        }
+        h.drop_at(to);
+        h.run_steps(3);
+    }
+
+    fn click(h: &mut Harness<App>, at: Pos2) {
+        h.hover_at(at);
+        h.step();
+        h.drag_at(at);
+        h.step();
+        h.drop_at(at);
+        h.step();
+    }
+
+    /// the mouse and the keys on a made take: the pitch drag with its snap, R, undo and redo, cutting and joining,
+    /// the vibrato tool's double click, the gain drag, the push tool, the box, saving, opening again, exporting
+    #[test]
+    fn the_editor_by_mouse_and_keys() {
+        let dir = std::env::temp_dir().join(format!("pitch-editor-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = take(&dir);
+        let mut h = open(&path);
+        {
+            let a = h.state();
+            assert_eq!(a.notes.len(), 2, "two notes");
+            assert!((a.notes[0].pitch - 57.0).abs() < 0.01 && (a.notes[1].pitch - 60.0).abs() < 0.01);
+            assert_eq!((a.notes[0].a, a.notes[0].b, a.notes[1].b), (50, 150, 250));
+        }
+        let ppn = h.state().ppn as f32;
+        // the pitch tool: dragged up 1.2 semitones' distance it lands on the semitone above
+        let p = at(&h, 0);
+        drag(&mut h, p, p - Vec2::new(0.0, 1.2 * ppn));
+        let a = h.state();
+        assert!((a.notes[0].pitch + a.notes[0].shift / 100.0 - 58.0).abs() < 1e-3, "snapped: shift {}", a.notes[0].shift);
+        assert!(a.sel.contains(&0) && a.dirty);
+        let (x, y) = (&a.take.as_ref().unwrap().x, &a.rendered);
+        let differs = |s0: usize, s1: usize| (s0..s1).any(|i| (x[i] - y[i]).abs() > 1e-4);
+        assert!(differs(30000, 60000), "the note's audio changed");
+        assert!(!differs(0, 20000) && !differs(80000, x.len()), "the rest is the take");
+        // Alt: no snap
+        let p = at(&h, 1);
+        h.event(egui::Event::ModifiersChanged(Modifiers::ALT));
+        drag(&mut h, p, p - Vec2::new(0.0, 0.33 * ppn));
+        h.event(egui::Event::ModifiersChanged(Modifiers::NONE));
+        h.step();
+        let s1 = h.state().notes[1].shift;
+        assert!(s1 > 20.0 && s1 < 45.0 && h.state().sel.contains(&1), "free drag: {s1}");
+        // R, undo, redo
+        h.key_press(Key::R);
+        h.run_steps(2);
+        assert_eq!(h.state().notes[1].shift, 0.0);
+        h.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+        h.run_steps(2);
+        assert_eq!(h.state().notes[1].shift, s1, "undo");
+        h.key_press_modifiers(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z);
+        h.run_steps(2);
+        assert_eq!(h.state().notes[1].shift, 0.0, "redo");
+        // X cuts the selected note (a steady one: in its middle), J joins the two parts again
+        let p = at(&h, 1);
+        click(&mut h, p);
+        h.key_press(Key::X);
+        h.run_steps(2);
+        assert_eq!(h.state().notes.iter().map(|n| (n.a, n.b)).collect::<Vec<_>>(), vec![(50, 150), (150, 200), (200, 250)]);
+        assert_eq!(h.state().sel.len(), 2);
+        h.key_press(Key::J);
+        h.run_steps(2);
+        assert_eq!(h.state().notes.len(), 2, "joined");
+        // the scissors: a click cuts there
+        h.key_press(Key::Num5);
+        h.step();
+        let p = at(&h, 1) + Vec2::new(0.2 * h.state().pps as f32, 0.0);
+        click(&mut h, p);
+        h.run_steps(2);
+        assert_eq!(h.state().notes.len(), 3);
+        assert!((h.state().notes[1].b as i64 - 220).abs() <= 1, "cut at the click: {}", h.state().notes[1].b);
+        h.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+        h.run_steps(2);
+        assert_eq!(h.state().notes.len(), 2);
+        // the gain tool: three semitones' distance down is -3 dB
+        h.key_press(Key::Num4);
+        h.step();
+        let p = at(&h, 1);
+        drag(&mut h, p, p + Vec2::new(0.0, 3.0 * ppn));
+        assert_eq!(h.state().notes[1].gain, -3.0);
+        // the vibrato tool: a double click flattens
+        h.key_press(Key::Num2);
+        h.step();
+        let p = at(&h, 1);
+        click(&mut h, p);
+        click(&mut h, p);
+        h.run_steps(2);
+        assert_eq!(h.state().notes[1].modulation, 0.0, "double click");
+        // the push tool: a drag on the curve makes a bump there, Delete removes it
+        h.key_press(Key::Num6);
+        h.step();
+        let p = at(&h, 1);
+        drag(&mut h, p, p - Vec2::new(0.0, 0.5 * ppn));
+        let a = h.state();
+        assert_eq!(a.bumps.len(), 1);
+        assert!((a.bumps[0].cents - 50.0).abs() < 8.0 && (a.bumps[0].at - 200.0).abs() < 2.0, "bump {:?}", a.bumps[0]);
+        assert_eq!(a.sel_bump, Some(0));
+        h.key_press(Key::CloseBracket);
+        h.run_steps(2);
+        assert_eq!(h.state().bumps[0].sigma, 10.0, "wider");
+        // the box (pitch tool): from above left of everything to below right selects both notes
+        h.key_press(Key::Num1);
+        h.step();
+        let area = h.state().area;
+        let (p0, p1) = (at(&h, 0), at(&h, 1));
+        drag(&mut h, Pos2::new(p0.x - 80.0, p1.y.min(p0.y) - 60.0).max(area.min + Vec2::splat(4.0)), Pos2::new(p1.x + 80.0, p0.y.max(p1.y) + 60.0));
+        assert_eq!(h.state().sel.len(), 2, "box");
+        // save, open again: the edits are back
+        h.key_press_modifiers(Modifiers::COMMAND, Key::S);
+        h.run_steps(2);
+        assert!(!h.state().dirty && std::path::Path::new(&format!("{path}.pe.json")).exists());
+        let (notes, bumps) = (h.state().notes.clone(), h.state().bumps.clone());
+        h.key_press_modifiers(Modifiers::COMMAND, Key::E);
+        h.run_steps(2);
+        let out = hound::WavReader::open(dir.join("made_edited.wav")).unwrap();
+        assert_eq!((out.spec().bits_per_sample, out.spec().sample_rate, out.len()), (24, 48000, 4 * 48000));
+        drop(h);
+        let h2 = open(&path);
+        assert_eq!((&h2.state().notes, &h2.state().bumps), (&notes, &bumps), "the saved project");
+        assert!(h2.state().rendered != h2.state().take.as_ref().unwrap().x, "and rendered");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

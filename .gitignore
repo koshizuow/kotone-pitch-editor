@@ -4,3 +4,4 @@ __pycache__/
 target/
 core/tests/golden/
 bench/*/target/
+*.pe.json

@@ -49,5 +49,7 @@ made voice.
 
 `app/` (crate `pitch-editor`): the native window (egui / eframe), look C. `./run.sh TAKE.wav`. Tools 1 pitch,
 2 vibrato, 3 drift, 4 gain, 5 scissors, 6 push (a Gaussian push on the pitch; [ ] its width); X cut (Shift+X at the playhead), J join, R reset, arrows, Ctrl+Z, Space,
-B. Playback pipes the samples to `aplay` for now. `tests/app_shot.sh TAKE.wav OUT.png` opens it on a virtual
+B; a box by dragging on empty space; Ctrl+S saves the project beside the take (TAKE.wav.pe.json, read again on
+opening), Ctrl+E exports TAKE_edited.wav (24-bit, the take's rate). Playback pipes the samples to `aplay` for now.
+`cargo test -p pitch-editor` drives the window by mouse and keys on a made take (egui_kittest). `tests/app_shot.sh TAKE.wav OUT.png` opens it on a virtual
 screen with a demo edit and checks the picture.
