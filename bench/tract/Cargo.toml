@@ -1,0 +1,12 @@
+[package]
+name = "bench-tract"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+tract-onnx = "0.21"
+ndarray-npy = "0.9"
+ndarray = "0.16"
+
+[workspace]

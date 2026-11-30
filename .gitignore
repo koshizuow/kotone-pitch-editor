@@ -3,3 +3,4 @@ __pycache__/
 *.npy
 target/
 core/tests/golden/
+bench/*/target/
