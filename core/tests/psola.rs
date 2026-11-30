@@ -68,3 +68,21 @@ fn a_note_moves_by_its_shift_and_the_rest_stays() {
         assert!(x[..a] == y[..a] && x[b..] == y[b..], "{cents} c: the take outside the changed range");
     }
 }
+
+#[test]
+fn a_note_cut_and_joined_again() {
+    // 40 frames at 60, then 40 at 62: cut by itself at the step; joined again it is the first note
+    let midi: Vec<f64> = (0..80).map(|i| if i < 40 { 60.0 } else { 62.0 }).collect();
+    let mut n = Note::new(0, 80, note_pitch(&midi, 0, 80));
+    n.gain = -3.0;
+    let at = cut_point(&midi, &n).unwrap();
+    assert_eq!(at, 40);
+    let (a, b) = split_note(&midi, &n, at).unwrap();
+    assert_eq!((a.a, a.b, b.a, b.b), (0, 40, 40, 80));
+    assert_eq!((a.pitch, b.pitch, a.gain, b.gain), (60.0, 62.0, -3.0, -3.0));
+    assert_eq!(merge_notes(&midi, &a, &b).unwrap(), n);
+    assert!(split_note(&midi, &n, 1).is_none() && split_note(&midi, &n, 79).is_none());
+    // a steady note is cut in its middle
+    let flat = vec![60.0; 30];
+    assert_eq!(cut_point(&flat, &Note::new(0, 30, 60.0)), Some(15));
+}

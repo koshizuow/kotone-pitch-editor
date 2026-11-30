@@ -1,0 +1,769 @@
+//! The pitch editor's window: a take's notes on a piano roll, moved by hand.
+//!
+//!     pitch-editor TAKE.wav [MODEL_DIR]
+//!
+//! MODEL_DIR (or PE_MODELS) holds rmvpe.ncnn.param / .bin. The f0 is kept in the cache folder per take.
+//! PE_SHOT=FILE: once the take shows, the window's pixels to FILE (a line `PE1 w h`, then RGBA) and quit;
+//! PE_DEMO=SECONDS: the note there up a semitone and selected (both for the tests).
+//! Tools: 1 pitch, 2 vibrato, 3 drift, 4 gain, 5 scissors. Look: direction C (near black, the notes as contours).
+use eframe::egui::{self, Color32, Key, Pos2, Rect, Sense, Stroke, Vec2};
+use pitch_core::*;
+use std::collections::BTreeSet;
+use std::io::Write;
+use std::sync::mpsc;
+
+const BG: Color32 = Color32::from_rgb(0x0c, 0x0d, 0x10);
+const PANEL: Color32 = Color32::from_rgb(0x15, 0x17, 0x1c);
+const BLACK_KEY: Color32 = Color32::from_rgb(0x10, 0x12, 0x16);
+const GRID: Color32 = Color32::from_rgb(0x22, 0x25, 0x2d);
+const TEXT: Color32 = Color32::from_rgb(0xe6, 0xe8, 0xee);
+const MUTED: Color32 = Color32::from_rgb(0x7d, 0x84, 0x94);
+const ACCENT: Color32 = Color32::from_rgb(0x37, 0xd6, 0xa4);
+const ORIG: Color32 = Color32::from_rgb(0xff, 0x6b, 0x6b);
+const CORR: Color32 = Color32::from_rgb(0x4c, 0xc9, 0xf0);
+const NOTE: Color32 = Color32::from_rgb(0x8b, 0x93, 0xa6);
+const UP: Color32 = Color32::from_rgb(0x4c, 0xc9, 0xf0);
+const DOWN: Color32 = Color32::from_rgb(0xff, 0xb4, 0x54);
+const SEL: Color32 = Color32::from_rgb(0xff, 0xf2, 0x75);
+const RULER: f32 = 22.0;
+const KEYS: f32 = 30.0;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Tool {
+    Pitch,
+    Vibrato,
+    Drift,
+    Gain,
+    Scissors,
+}
+
+struct Take {
+    x: Vec<f64>,
+    rate: u32,
+    f0: Vec<f64>,
+    midi: Vec<f64>,
+    /// level per frame, dB under the take's loud parts
+    env: Vec<f32>,
+}
+
+struct Play {
+    child: std::process::Child,
+    from: f64,
+    at: std::time::Instant,
+}
+
+struct Drag {
+    y0: f32,
+    before: Vec<Note>,
+    start: Vec<(usize, f64)>,
+    grabbed: usize,
+}
+
+struct App {
+    name: String,
+    take: Option<Take>,
+    loading: Option<mpsc::Receiver<Result<Take, String>>>,
+    notes: Vec<Note>,
+    rendered: Vec<f64>,
+    sel: BTreeSet<usize>,
+    tool: Tool,
+    snap: bool,
+    listen_take: bool,
+    // the view: seconds at the left edge, px per second, MIDI at the top, px per semitone
+    t0: f64,
+    pps: f64,
+    top: f64,
+    ppn: f64,
+    undo: Vec<Vec<Note>>,
+    redo: Vec<Vec<Note>>,
+    playhead: f64,
+    play: Option<Play>,
+    drag: Option<Drag>,
+    status: String,
+    shot: Option<(String, u32)>,
+}
+
+fn read_wav(path: &str) -> Result<(Vec<f64>, u32), String> {
+    let mut r = hound::WavReader::open(path).map_err(|e| format!("{path}: {e}"))?;
+    let spec = r.spec();
+    let ch = spec.channels as usize;
+    let all: Vec<f64> = match spec.sample_format {
+        hound::SampleFormat::Float => r.samples::<f32>().map(|s| s.unwrap_or(0.0) as f64).collect(),
+        hound::SampleFormat::Int => {
+            let k = 1.0 / (1u64 << (spec.bits_per_sample - 1)) as f64;
+            r.samples::<i32>().map(|s| s.unwrap_or(0) as f64 * k).collect()
+        }
+    };
+    Ok((all.chunks(ch).map(|c| c.iter().sum::<f64>() / ch as f64).collect(), spec.sample_rate))
+}
+
+/// the take read and analysed (the f0 from the cache when this take was analysed before)
+fn load(path: String, models: String) -> Result<Take, String> {
+    let (x, rate) = read_wav(&path)?;
+    let cache = std::env::var("XDG_CACHE_HOME").map(std::path::PathBuf::from).unwrap_or_else(|_| std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".cache")).join("pitch-editor");
+    let _ = std::fs::create_dir_all(&cache);
+    let key = format!("{}-{}-{rate}.f64", std::path::Path::new(&path).file_stem().unwrap_or_default().to_string_lossy().replace(' ', "_"), x.len());
+    let file = cache.join(key);
+    let f0: Vec<f64> = match std::fs::read(&file) {
+        Ok(b) => b.chunks_exact(8).map(|c| f64::from_le_bytes(c.try_into().unwrap())).collect(),
+        Err(_) => {
+            let tr = pitch_track::Tracker::load(std::path::Path::new(&models), 4)?;
+            let mono: Vec<f32> = x.iter().map(|v| *v as f32).collect();
+            let f = tr.f0(&mono, rate)?;
+            let _ = std::fs::write(&file, f.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>());
+            f
+        }
+    };
+    let k = frame_sample(1, rate);
+    let mut env: Vec<f32> = (0..f0.len())
+        .map(|i| {
+            let s = &x[(i * k).min(x.len())..((i + 1) * k).min(x.len())];
+            (10.0 * (s.iter().map(|v| v * v).sum::<f64>() / s.len().max(1) as f64 + 1e-14).log10()) as f32
+        })
+        .collect();
+    let mut sorted = env.clone();
+    sorted.sort_by(|a, b| a.total_cmp(b));
+    let loud = sorted[(sorted.len() as f64 * 0.995) as usize % sorted.len().max(1)];
+    env.iter_mut().for_each(|v| *v -= loud);
+    let midi = to_midi(&f0);
+    Ok(Take { x, rate, f0, midi, env })
+}
+
+impl App {
+    fn new(cc: &eframe::CreationContext<'_>, path: String, models: String) -> App {
+        // a font with the Chinese glyphs, from the system
+        let mut fonts = egui::FontDefinitions::default();
+        for (p, index) in [("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", 3), ("/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc", 3), ("C:\\Windows\\Fonts\\msjh.ttc", 0)] {
+            if let Ok(bytes) = std::fs::read(p) {
+                let mut data = egui::FontData::from_owned(bytes);
+                data.index = index;
+                fonts.font_data.insert("cjk".into(), data.into());
+                for fam in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+                    fonts.families.entry(fam).or_default().push("cjk".into());
+                }
+                break;
+            }
+        }
+        cc.egui_ctx.set_fonts(fonts);
+        let mut v = egui::Visuals::dark();
+        v.panel_fill = PANEL;
+        v.override_text_color = Some(TEXT);
+        v.selection.bg_fill = ACCENT.gamma_multiply(0.25);
+        v.selection.stroke = Stroke::new(1.0, ACCENT);
+        cc.egui_ctx.set_visuals(v);
+        let (tx, rx) = mpsc::channel();
+        let (p, ctx) = (path.clone(), cc.egui_ctx.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(load(p, models));
+            ctx.request_repaint();
+        });
+        App {
+            name: std::path::Path::new(&path).file_name().unwrap_or_default().to_string_lossy().into(),
+            take: None,
+            loading: Some(rx),
+            notes: Vec::new(),
+            rendered: Vec::new(),
+            sel: BTreeSet::new(),
+            tool: Tool::Pitch,
+            snap: true,
+            listen_take: false,
+            t0: 0.0,
+            pps: 160.0,
+            top: 80.0,
+            ppn: 18.0,
+            undo: Vec::new(),
+            redo: Vec::new(),
+            playhead: 0.0,
+            play: None,
+            drag: None,
+            status: "分析中…".into(),
+            shot: std::env::var("PE_SHOT").ok().map(|p| (p, 0)),
+        }
+    }
+
+    fn render(&mut self) {
+        let Some(t) = &self.take else { return };
+        let started = std::time::Instant::now();
+        let (y, changed) = render::render(&t.x, t.rate, &t.f0, &t.midi, &self.notes);
+        self.rendered = y;
+        self.status = format!("渲染完成（{} 段，{:.0} ms）", changed.len(), started.elapsed().as_secs_f64() * 1000.0);
+        if self.play.is_some() && !self.listen_take {
+            let at = self.now();
+            self.start(at);
+        }
+    }
+
+    /// the notes changed from `before`: onto the undo list, rendered
+    fn commit(&mut self, before: Vec<Note>) {
+        if before == self.notes {
+            return;
+        }
+        self.undo.push(before);
+        if self.undo.len() > 500 {
+            self.undo.remove(0);
+        }
+        self.redo.clear();
+        self.render();
+    }
+
+    fn now(&self) -> f64 {
+        self.play.as_ref().map_or(self.playhead, |p| p.from + p.at.elapsed().as_secs_f64())
+    }
+
+    fn stop(&mut self) {
+        if let Some(mut p) = self.play.take() {
+            let _ = p.child.kill();
+            let _ = p.child.wait();
+        }
+    }
+
+    /// play from `from` seconds: the samples piped to aplay (float32 mono at the take's rate)
+    fn start(&mut self, from: f64) {
+        self.stop();
+        let Some(t) = &self.take else { return };
+        let src = if self.listen_take { &t.x } else { &self.rendered };
+        let s = ((from * t.rate as f64) as usize).min(src.len());
+        let bytes: Vec<u8> = src[s..].iter().flat_map(|v| (*v as f32).to_le_bytes()).collect();
+        let child = std::process::Command::new("aplay")
+            .args(["-q", "-t", "raw", "-f", "FLOAT_LE", "-c", "1", "-r", &t.rate.to_string(), "-"])
+            .stdin(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+        match child {
+            Ok(mut c) => {
+                if let Some(mut stdin) = c.stdin.take() {
+                    std::thread::spawn(move || {
+                        let _ = stdin.write_all(&bytes);
+                    });
+                }
+                self.play = Some(Play { child: c, from, at: std::time::Instant::now() });
+            }
+            Err(e) => self.status = format!("無法播放（aplay：{e}）"),
+        }
+    }
+
+    fn note_at(&self, t: f64, m: f64) -> Option<usize> {
+        self.notes.iter().position(|n| t >= n.a as f64 * HOP && t <= n.b as f64 * HOP && (m - (n.pitch + n.shift / 100.0)).abs() <= 0.45)
+    }
+
+    fn value(n: &Note, tool: Tool) -> f64 {
+        match tool {
+            Tool::Pitch | Tool::Scissors => n.shift,
+            Tool::Vibrato => n.modulation,
+            Tool::Drift => n.drift,
+            Tool::Gain => n.gain,
+        }
+    }
+
+    fn set(n: &mut Note, tool: Tool, v: f64) {
+        match tool {
+            Tool::Pitch | Tool::Scissors => n.shift = (v * 10.0).round() / 10.0,
+            Tool::Vibrato => n.modulation = (v.clamp(0.0, 3.0) * 100.0).round() / 100.0,
+            Tool::Drift => n.drift = (v.clamp(0.0, 3.0) * 100.0).round() / 100.0,
+            Tool::Gain => n.gain = (v.clamp(-24.0, 12.0) * 2.0).round() / 2.0,
+        }
+    }
+
+    /// the selected notes cut (each at `at` when it is inside, else where cut_point says) and both parts selected
+    fn split(&mut self, at: Option<usize>) {
+        let Some(t) = &self.take else { return };
+        let before = self.notes.clone();
+        let mut out = Vec::new();
+        let mut sel = BTreeSet::new();
+        for (i, n) in self.notes.iter().enumerate() {
+            let cut = if self.sel.contains(&i) { at.filter(|f| *f > n.a && *f < n.b).or_else(|| cut_point(&t.midi, n)) } else { None };
+            match cut.and_then(|f| split_note(&t.midi, n, f)) {
+                Some((a, b)) => {
+                    sel.insert(out.len());
+                    sel.insert(out.len() + 1);
+                    out.push(a);
+                    out.push(b);
+                }
+                None => {
+                    if self.sel.contains(&i) {
+                        sel.insert(out.len());
+                    }
+                    out.push(n.clone());
+                }
+            }
+        }
+        self.notes = out;
+        self.sel = sel;
+        self.commit(before);
+    }
+
+    /// each selected note joined with the next when they touch
+    fn merge(&mut self) {
+        let Some(t) = &self.take else { return };
+        let before = self.notes.clone();
+        let mut out: Vec<Note> = Vec::new();
+        let mut sel = BTreeSet::new();
+        let mut join = false;
+        for (i, n) in self.notes.iter().enumerate() {
+            let merged = if join { out.last().and_then(|l| merge_notes(&t.midi, l, n)) } else { None };
+            match merged {
+                Some(m) => {
+                    *out.last_mut().unwrap() = m;
+                }
+                None => out.push(n.clone()),
+            }
+            if self.sel.contains(&i) {
+                sel.insert(out.len() - 1);
+            }
+            join = self.sel.contains(&i);
+        }
+        self.notes = out;
+        self.sel = sel;
+        self.commit(before);
+    }
+
+    fn keys(&mut self, ctx: &egui::Context) {
+        let (mut pressed, mods) = (Vec::new(), ctx.input(|i| i.modifiers));
+        ctx.input(|i| {
+            for k in [Key::Space, Key::Enter, Key::B, Key::R, Key::X, Key::J, Key::Z, Key::Y, Key::A, Key::Escape, Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::ArrowUp, Key::ArrowDown, Key::ArrowLeft, Key::ArrowRight] {
+                if i.key_pressed(k) {
+                    pressed.push(k);
+                }
+            }
+        });
+        for k in pressed {
+            match k {
+                Key::Space => {
+                    if self.play.is_some() {
+                        self.playhead = self.now();
+                        self.stop();
+                    } else {
+                        self.start(self.playhead);
+                    }
+                }
+                Key::Enter => {
+                    if let Some(p) = &self.play {
+                        self.playhead = p.from;
+                    }
+                    self.stop();
+                }
+                Key::B => {
+                    self.listen_take = !self.listen_take;
+                    if self.play.is_some() {
+                        let at = self.now();
+                        self.start(at);
+                    }
+                }
+                Key::Num1 => self.tool = Tool::Pitch,
+                Key::Num2 => self.tool = Tool::Vibrato,
+                Key::Num3 => self.tool = Tool::Drift,
+                Key::Num4 => self.tool = Tool::Gain,
+                Key::Num5 => self.tool = Tool::Scissors,
+                Key::Escape => self.sel.clear(),
+                Key::A if mods.command => self.sel = (0..self.notes.len()).collect(),
+                Key::Z if mods.command && mods.shift => self.redo_step(),
+                Key::Y if mods.command => self.redo_step(),
+                Key::Z if mods.command => {
+                    if let Some(prev) = self.undo.pop() {
+                        self.redo.push(std::mem::replace(&mut self.notes, prev));
+                        self.sel.clear();
+                        self.render();
+                    }
+                }
+                Key::R if !self.sel.is_empty() => {
+                    let before = self.notes.clone();
+                    for i in self.sel.clone() {
+                        let n = &mut self.notes[i];
+                        (n.shift, n.modulation, n.drift, n.gain) = (0.0, 1.0, 1.0, 0.0);
+                    }
+                    self.commit(before);
+                }
+                Key::X if !self.sel.is_empty() => {
+                    let at = mods.shift.then(|| (self.now() / HOP) as usize);
+                    self.split(at);
+                }
+                Key::J if !self.sel.is_empty() => self.merge(),
+                Key::ArrowUp | Key::ArrowDown if !self.sel.is_empty() => {
+                    let before = self.notes.clone();
+                    let dir = if k == Key::ArrowUp { 1.0 } else { -1.0 };
+                    for i in self.sel.clone() {
+                        let n = &mut self.notes[i];
+                        if mods.alt {
+                            n.shift = ((n.shift + 5.0 * dir) * 10.0).round() / 10.0;
+                        } else {
+                            let m = n.pitch + n.shift / 100.0;
+                            let target = if dir > 0.0 { (m + 1e-6).floor() + 1.0 } else { (m - 1e-6).ceil() - 1.0 };
+                            n.shift = ((target - n.pitch) * 1000.0).round() / 10.0;
+                        }
+                    }
+                    self.commit(before);
+                }
+                Key::ArrowLeft | Key::ArrowRight if !self.notes.is_empty() => {
+                    let cur = self.sel.iter().next_back().copied();
+                    let i = match (cur, k == Key::ArrowRight) {
+                        (Some(c), true) => (c + 1).min(self.notes.len() - 1),
+                        (Some(c), false) => c.saturating_sub(1),
+                        (None, _) => self.notes.iter().position(|n| n.a as f64 * HOP >= self.playhead).unwrap_or(0),
+                    };
+                    if !mods.shift {
+                        self.sel.clear();
+                    }
+                    self.sel.insert(i);
+                    let n = &self.notes[i];
+                    self.t0 = self.t0.min(n.a as f64 * HOP - 0.5).max(0.0);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn redo_step(&mut self) {
+        if let Some(next) = self.redo.pop() {
+            self.undo.push(std::mem::replace(&mut self.notes, next));
+            self.sel.clear();
+            self.render();
+        }
+    }
+
+    fn roll(&mut self, ui: &mut egui::Ui) {
+        let (resp, p) = ui.allocate_painter(ui.available_size(), Sense::click_and_drag());
+        let r = resp.rect;
+        p.rect_filled(r, 0.0, BG);
+        let Some(t) = &self.take else {
+            p.text(r.center(), egui::Align2::CENTER_CENTER, &self.status, egui::FontId::proportional(18.0), MUTED);
+            return;
+        };
+        let area = Rect::from_min_max(Pos2::new(r.left() + KEYS, r.top() + RULER), r.max);
+        let (t0, pps, top, ppn) = (self.t0, self.pps, self.top, self.ppn);
+        let x_of = |f: f64| area.left() + ((f * HOP - t0) * pps) as f32;
+        let y_of = |m: f64| area.top() + ((top - m) * ppn) as f32;
+        let t_of = |x: f32| t0 + (x - area.left()) as f64 / pps;
+        let m_of = |y: f32| top - (y - area.top()) as f64 / ppn;
+        // lanes and keys
+        let (m_lo, m_hi) = (m_of(r.bottom()).floor() as i64, top.ceil() as i64);
+        for m in m_lo..=m_hi {
+            let y = y_of(m as f64 + 0.5);
+            if [1, 3, 6, 8, 10].contains(&m.rem_euclid(12)) {
+                p.rect_filled(Rect::from_min_size(Pos2::new(area.left(), y), Vec2::new(area.width(), ppn as f32)), 0.0, BLACK_KEY);
+            }
+            p.line_segment([Pos2::new(area.left(), y), Pos2::new(r.right(), y)], Stroke::new(if m.rem_euclid(12) == 11 { 1.0 } else { 0.5 }, GRID));
+        }
+        p.rect_filled(Rect::from_min_max(Pos2::new(r.left(), area.top()), Pos2::new(area.left(), r.bottom())), 0.0, PANEL);
+        for m in m_lo..=m_hi {
+            if m.rem_euclid(12) == 0 {
+                p.text(Pos2::new(r.left() + 5.0, y_of(m as f64)), egui::Align2::LEFT_CENTER, format!("C{}", m / 12 - 1), egui::FontId::monospace(10.0), MUTED);
+            }
+        }
+        // ruler
+        p.rect_filled(Rect::from_min_max(r.min, Pos2::new(r.right(), area.top())), 0.0, PANEL);
+        let step = if pps > 200.0 { 0.5 } else if pps > 60.0 { 1.0 } else if pps > 20.0 { 5.0 } else { 10.0 };
+        let mut s = (t0 / step).ceil() * step;
+        while x_of(s / HOP) < r.right() {
+            let x = x_of(s / HOP);
+            p.line_segment([Pos2::new(x, area.top()), Pos2::new(x, r.bottom())], Stroke::new(0.5, GRID));
+            p.text(Pos2::new(x + 4.0, r.top() + RULER / 2.0), egui::Align2::LEFT_CENTER, format!("{}:{:04.1}", (s / 60.0) as u32, s % 60.0), egui::FontId::monospace(10.0), MUTED);
+            s += step;
+        }
+        let clip = p.with_clip_rect(area);
+        let (fa, fb) = (((t0 / HOP) as usize).min(t.f0.len()), ((t_of(r.right()) / HOP) as usize + 2).min(t.f0.len()));
+        // the notes: contours as thick as the take is loud there
+        for (i, n) in self.notes.iter().enumerate() {
+            if n.b < fa || n.a > fb {
+                continue;
+            }
+            let yc = y_of(n.pitch + n.shift / 100.0);
+            let col = if n.shift > 0.0 { UP } else if n.shift < 0.0 { DOWN } else if n.pitch_edited() || n.gain != 0.0 { ACCENT } else { NOTE };
+            let half = |f: usize| -> f32 {
+                let (lo, hi) = (f.saturating_sub(1).max(n.a), (f + 2).min(n.b));
+                let e = t.env[lo..hi].iter().sum::<f32>() / (hi - lo).max(1) as f32 + n.gain as f32;
+                let v = ((e + 30.0) / 30.0).clamp(0.0, 1.0);
+                ((0.1 + 0.9 * v * v) * 0.48 * ppn as f32).max(1.5)
+            };
+            let stepf = ((1.0 / (pps * HOP)) as usize).max(1);
+            let frames: Vec<usize> = (n.a..n.b).step_by(stepf).chain([n.b - 1]).collect();
+            let upper: Vec<Pos2> = frames.iter().map(|&f| Pos2::new(x_of(f as f64), yc - half(f))).collect();
+            let lower: Vec<Pos2> = frames.iter().rev().map(|&f| Pos2::new(x_of(f as f64), yc + half(f))).collect();
+            let mut pts = upper;
+            pts.extend(lower);
+            let selected = self.sel.contains(&i);
+            let stroke = if selected { Stroke::new(2.0, SEL) } else { Stroke::new(1.3, col.gamma_multiply(if col == NOTE { 0.85 } else { 1.0 })) };
+            clip.add(egui::Shape::closed_line(pts, stroke));
+            clip.line_segment([Pos2::new(x_of(n.a as f64), yc), Pos2::new(x_of(n.b as f64), yc)], Stroke::new(0.5, col.gamma_multiply(0.35)));
+        }
+        // the pitch: the take's, and as edited
+        let off = offsets(&self.notes, &t.midi);
+        for moved in [false, true] {
+            let mut run: Vec<Pos2> = Vec::new();
+            let flush = |run: &mut Vec<Pos2>| {
+                if run.len() > 1 {
+                    clip.add(egui::Shape::line(std::mem::take(run), if moved { Stroke::new(2.0, CORR) } else { Stroke::new(1.2, ORIG) }));
+                }
+                run.clear();
+            };
+            for f in fa..fb {
+                let v = t.midi[f];
+                if !v.is_finite() || (moved && off[f] == 0.0) {
+                    flush(&mut run);
+                    continue;
+                }
+                run.push(Pos2::new(x_of(f as f64), y_of(v + if moved { off[f] / 100.0 } else { 0.0 })));
+            }
+            flush(&mut run);
+        }
+        let now = self.now();
+        let px = x_of(now / HOP);
+        p.line_segment([Pos2::new(px, r.top()), Pos2::new(px, r.bottom())], Stroke::new(1.5, ACCENT));
+
+        // ---- the mouse
+        let mods = ui.input(|i| i.modifiers);
+        if resp.hovered() {
+            let (scroll, hover) = ui.input(|i| (i.smooth_scroll_delta, i.pointer.hover_pos()));
+            if let (true, Some(h)) = (scroll != Vec2::ZERO, hover) {
+                if mods.command {
+                    let at = t_of(h.x);
+                    self.pps = (self.pps * (scroll.y as f64 * 0.004).exp()).clamp(5.0, 2000.0);
+                    self.t0 = (at - (h.x - area.left()) as f64 / self.pps).max(0.0);
+                } else if mods.shift {
+                    let at = m_of(h.y);
+                    self.ppn = (self.ppn * ((scroll.y + scroll.x) as f64 * 0.004).exp()).clamp(4.0, 60.0);
+                    self.top = at + (h.y - area.top()) as f64 / self.ppn;
+                } else if mods.alt {
+                    self.t0 = (self.t0 - scroll.y as f64 / self.pps).max(0.0);
+                } else {
+                    self.top += scroll.y as f64 / self.ppn;
+                    self.t0 = (self.t0 - scroll.x as f64 / self.pps).max(0.0);
+                }
+            }
+        }
+        let pos = resp.interact_pointer_pos();
+        if let (true, Some(c)) = (resp.clicked() || resp.drag_started(), pos) {
+            if c.y < area.top() {
+                let playing = self.play.is_some();
+                self.stop();
+                self.playhead = t_of(c.x).max(0.0);
+                if playing {
+                    self.start(self.playhead);
+                }
+            } else if resp.drag_started_by(egui::PointerButton::Middle) {
+            } else {
+                let hit = self.note_at(t_of(c.x), m_of(c.y));
+                match hit {
+                    Some(i) if self.tool == Tool::Scissors => {
+                        if resp.clicked() {
+                            self.sel = BTreeSet::from([i]);
+                            self.split(Some((t_of(c.x) / HOP).round() as usize));
+                        }
+                    }
+                    Some(i) => {
+                        if mods.shift || mods.command {
+                            if !self.sel.remove(&i) {
+                                self.sel.insert(i);
+                            }
+                        } else if !self.sel.contains(&i) {
+                            self.sel = BTreeSet::from([i]);
+                        }
+                        if resp.drag_started() {
+                            let start = self.sel.iter().map(|&k| (k, App::value(&self.notes[k], self.tool))).collect();
+                            self.drag = Some(Drag { y0: c.y, before: self.notes.clone(), start, grabbed: i });
+                        }
+                    }
+                    None => {
+                        if resp.clicked() && !mods.shift {
+                            self.sel.clear();
+                        }
+                    }
+                }
+            }
+        }
+        if resp.double_clicked() && self.tool != Tool::Pitch && self.tool != Tool::Scissors {
+            if let Some(i) = pos.and_then(|c| self.note_at(t_of(c.x), m_of(c.y))) {
+                let before = self.notes.clone();
+                let to = if self.tool == Tool::Gain { 0.0 } else if App::value(&self.notes[i], self.tool) == 0.0 { 1.0 } else { 0.0 };
+                for k in self.sel.clone() {
+                    App::set(&mut self.notes[k], self.tool, to);
+                }
+                self.commit(before);
+            }
+        }
+        if resp.dragged_by(egui::PointerButton::Middle) || (resp.dragged() && self.drag.is_none() && mods.command) {
+            let d = resp.drag_delta();
+            self.t0 = (self.t0 - d.x as f64 / self.pps).max(0.0);
+            self.top += d.y as f64 / self.ppn;
+        }
+        if let (Some(d), Some(c)) = (&self.drag, pos) {
+            let dm = (d.y0 - c.y) as f64 / self.ppn; // semitones dragged
+            for &(k, v0) in &d.start {
+                let v = match self.tool {
+                    Tool::Pitch => {
+                        let mut cents = dm * 100.0;
+                        if self.snap && !mods.alt {
+                            // the grabbed note lands on a semitone, the others move with it
+                            let g = &d.before[d.grabbed];
+                            let target = (g.pitch + (g.shift + cents) / 100.0).round();
+                            cents = (target - g.pitch) * 100.0 - g.shift;
+                        }
+                        v0 + cents
+                    }
+                    Tool::Vibrato | Tool::Drift => v0 + dm * 0.25,
+                    Tool::Gain => v0 + dm,
+                    Tool::Scissors => v0,
+                };
+                App::set(&mut self.notes[k], self.tool, v);
+            }
+        }
+        if resp.drag_stopped() {
+            if let Some(d) = self.drag.take() {
+                self.commit(d.before);
+            }
+        }
+    }
+}
+
+impl eframe::App for App {
+    fn ui(&mut self, root: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = &root.ctx().clone();
+        if let Some(rx) = &self.loading {
+            if let Ok(res) = rx.try_recv() {
+                self.loading = None;
+                match res {
+                    Ok(t) => {
+                        self.notes = notes(&t.midi);
+                        self.rendered = t.x.clone();
+                        if let Some(first) = self.notes.first() {
+                            self.t0 = (first.a as f64 * HOP - 1.0).max(0.0);
+                            let (lo, hi) = self.notes.iter().fold((f64::MAX, f64::MIN), |(l, h), n| (l.min(n.pitch), h.max(n.pitch)));
+                            self.top = hi + 4.0;
+                            self.ppn = (560.0 / (hi - lo + 8.0)).clamp(8.0, 30.0);
+                        }
+                        self.status = format!("就緒：{} 個音", self.notes.len());
+                        self.take = Some(t);
+                        // PE_DEMO=seconds: that note up a semitone and selected, the view on it (for screenshots)
+                        if let Some(at) = std::env::var("PE_DEMO").ok().and_then(|v| v.parse::<f64>().ok()) {
+                            if let Some(i) = self.notes.iter().position(|n| (n.a as f64 * HOP..n.b as f64 * HOP).contains(&at)) {
+                                let before = self.notes.clone();
+                                self.notes[i].shift = ((self.notes[i].pitch.round() + 1.0 - self.notes[i].pitch) * 1000.0).round() / 10.0;
+                                if let Some(n) = self.notes.get_mut(i + 3) {
+                                    n.shift = -40.0;
+                                }
+                                self.sel = BTreeSet::from([i]);
+                                self.t0 = at - 1.5;
+                                self.commit(before);
+                            }
+                        }
+                    }
+                    Err(e) => self.status = format!("讀取失敗：{e}"),
+                }
+            }
+        }
+        if ctx.memory(|m| m.focused().is_none()) {
+            self.keys(ctx);
+        }
+        if let Some(p) = &mut self.play {
+            if matches!(p.child.try_wait(), Ok(Some(_))) {
+                self.playhead = self.now();
+                self.play = None;
+            } else {
+                let now = self.now();
+                if (now - self.t0) * self.pps > ctx.content_rect().width() as f64 * 0.85 {
+                    self.t0 = now - ctx.content_rect().width() as f64 * 0.15 / self.pps;
+                }
+                ctx.request_repaint();
+            }
+        }
+        egui::Panel::top("bar").exact_size(44.0).show(root, |ui| {
+            ui.horizontal_centered(|ui| {
+                ui.label(egui::RichText::new("修音編輯器").strong());
+                ui.label(egui::RichText::new(match &self.take {
+                    Some(t) => format!("{} · {} Hz", self.name, t.rate),
+                    None => self.name.clone(),
+                }).color(MUTED).monospace());
+                ui.add_space(16.0);
+                for (tool, label) in [(Tool::Pitch, "1 音高"), (Tool::Vibrato, "2 顫音"), (Tool::Drift, "3 漂移"), (Tool::Gain, "4 音量"), (Tool::Scissors, "5 切分")] {
+                    ui.selectable_value(&mut self.tool, tool, label);
+                }
+                ui.add_space(16.0);
+                if ui.button(if self.play.is_some() { "❚❚" } else { "▶" }).clicked() {
+                    if self.play.is_some() {
+                        self.playhead = self.now();
+                        self.stop();
+                    } else {
+                        self.start(self.playhead);
+                    }
+                }
+                if ui.selectable_label(self.listen_take, if self.listen_take { "聽：原音" } else { "聽：修正後" }).clicked() {
+                    self.listen_take = !self.listen_take;
+                    if self.play.is_some() {
+                        let at = self.now();
+                        self.start(at);
+                    }
+                }
+                ui.toggle_value(&mut self.snap, "吸附：半音");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(egui::RichText::new(&self.status).color(MUTED));
+                });
+            });
+        });
+        egui::Panel::bottom("cells").exact_size(58.0).show(root, |ui| {
+            ui.horizontal_centered(|ui| {
+                let one = (self.sel.len() == 1).then(|| self.notes[*self.sel.iter().next().unwrap()].clone());
+                let name = |m: f64| {
+                    let near = m.round() as i64;
+                    format!("{}{} {:+.0} cent", ["C", "C♯", "D", "D♯", "E", "F", "F♯", "G", "G♯", "A", "A♯", "B"][near.rem_euclid(12) as usize], near / 12 - 1, (m - near as f64) * 100.0)
+                };
+                let cells: [(&str, String, Color32); 5] = match &one {
+                    Some(n) => [
+                        ("音高", name(n.pitch + n.shift / 100.0), TEXT),
+                        ("移動", format!("{:+.1} cent", n.shift), if n.shift > 0.0 { UP } else if n.shift < 0.0 { DOWN } else { TEXT }),
+                        ("顫音", format!("{:.0} %", n.modulation * 100.0), TEXT),
+                        ("漂移", format!("{:.0} %", n.drift * 100.0), TEXT),
+                        ("音量", format!("{:+.1} dB", n.gain), TEXT),
+                    ],
+                    None => [("音高", "—".into(), MUTED), ("移動", "—".into(), MUTED), ("顫音", "—".into(), MUTED), ("漂移", "—".into(), MUTED), ("音量", "—".into(), MUTED)],
+                };
+                for (k, v, col) in cells {
+                    egui::Frame::new().stroke(Stroke::new(1.0, GRID)).inner_margin(egui::Margin::symmetric(8, 4)).show(ui, |ui| {
+                        ui.set_width(118.0);
+                        ui.vertical(|ui| {
+                            ui.label(egui::RichText::new(k).size(10.0).color(MUTED));
+                            ui.label(egui::RichText::new(v).size(14.0).strong().color(col).monospace());
+                        });
+                    });
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let text = match &one {
+                        Some(n) => format!("原唱 {}  {:.2}–{:.2} s", name(n.pitch), n.a as f64 * HOP, n.b as f64 * HOP),
+                        None if self.sel.len() > 1 => format!("選取 {} 個音", self.sel.len()),
+                        None => "點音符選取；X 切分、J 合併、R 還原".into(),
+                    };
+                    ui.label(egui::RichText::new(text).color(MUTED).monospace().size(11.0));
+                });
+            });
+        });
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(BG)).show(root, |ui| self.roll(ui));
+        // PE_SHOT=path: a screenshot once the take is shown, then quit (for the tests)
+        if let (Some((path, n)), true) = (&mut self.shot, self.take.is_some()) {
+            *n += 1;
+            if *n == 20 {
+                let (path, ctx2) = (path.clone(), ctx.clone());
+                ctx.request_screenshot(move |img| {
+                    let mut out = format!("PE1 {} {}\n", img.width(), img.height()).into_bytes();
+                    out.extend_from_slice(img.as_raw());
+                    let _ = std::fs::write(&path, &out);
+                    ctx2.send_viewport_cmd(egui::ViewportCommand::Close);
+                });
+            }
+            ctx.request_repaint();
+        }
+    }
+
+    fn on_exit(&mut self) {
+        self.stop();
+    }
+}
+
+fn main() -> eframe::Result {
+    let a: Vec<String> = std::env::args().collect();
+    if a.len() < 2 {
+        eprintln!("pitch-editor TAKE.wav [MODEL_DIR]");
+        std::process::exit(2);
+    }
+    let models = a.get(2).cloned().or_else(|| std::env::var("PE_MODELS").ok()).unwrap_or_else(|| "/path/to/work/assets/models/pitch/ncnn".into());
+    let path = a[1].clone();
+    let opt = eframe::NativeOptions { viewport: egui::ViewportBuilder::default().with_inner_size([1280.0, 720.0]).with_title("修音編輯器"), ..Default::default() };
+    eframe::run_native("pitch-editor", opt, Box::new(move |cc| Ok(Box::new(App::new(cc, path, models)))))
+}

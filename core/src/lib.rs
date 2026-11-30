@@ -209,3 +209,38 @@ pub fn gain_curve(notes: &[Note], rate: u32, s0: usize, s1: usize) -> Vec<f64> {
     }
     db.into_iter().map(|g| 10f64.powf(g / 20.0)).collect()
 }
+
+/// The frame inside a note where it is best cut by itself: where its pitch (median of 3) steps most between
+/// neighbouring frames, if that step is at least half a semitone; else its middle. None if the note is under 4 frames.
+pub fn cut_point(midi: &[f64], n: &Note) -> Option<usize> {
+    if n.b - n.a < 4 {
+        return None;
+    }
+    let (mut best, mut at) = (0.0, (n.a + n.b) / 2);
+    for i in n.a + 2..n.b - 1 {
+        let (p, q) = (midi[i - 1], midi[i]);
+        if p.is_finite() && q.is_finite() && (q - p).abs() > best {
+            best = (q - p).abs();
+            at = i;
+        }
+    }
+    Some(if best >= 0.5 { at } else { (n.a + n.b) / 2 })
+}
+
+/// A note cut at frame `at` (inside it, at least 2 frames from each end) into two that keep its edits; each part's
+/// pitch is its own. None when `at` does not fit.
+pub fn split_note(midi: &[f64], n: &Note, at: usize) -> Option<(Note, Note)> {
+    if at < n.a + 2 || at + 2 > n.b {
+        return None;
+    }
+    let part = |a: usize, b: usize| {
+        let has = midi[a..b].iter().any(|v| v.is_finite());
+        Note { a, b, pitch: if has { note_pitch(midi, a, b) } else { n.pitch }, ..n.clone() }
+    };
+    Some((part(n.a, at), part(at, n.b)))
+}
+
+/// Two notes that touch (the first ends where the second starts) as one, with the first's edits
+pub fn merge_notes(midi: &[f64], first: &Note, second: &Note) -> Option<Note> {
+    (first.b == second.a).then(|| Note { a: first.a, b: second.b, pitch: note_pitch(midi, first.a, second.b), ..first.clone() })
+}

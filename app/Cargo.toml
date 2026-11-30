@@ -1,0 +1,11 @@
+[package]
+name = "pitch-editor"
+version = "0.1.0"
+edition = "2021"
+description = "The pitch editor: a native window on pitch-core and pitch-track"
+
+[dependencies]
+pitch-core = { path = "../core" }
+pitch-track = { path = "../track" }
+hound = "3"
+eframe = "0.37.0"
