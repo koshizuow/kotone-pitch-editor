@@ -1,3 +1,5 @@
 __pycache__/
 *.wav
 *.npy
+target/
+core/tests/golden/

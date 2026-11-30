@@ -1,0 +1,208 @@
+//! The pitch editor's core, without audio I/O or a window: a take's pitch track cut into notes, and each note's edits
+//! (shift, modulation, drift, gain) as the curves a renderer applies. Ported from the Python prototype (pe/analysis.py,
+//! pe/render.py), whose output is the golden data in tests/.
+//!
+//! Frames are 10 ms (HOP). Pitch is MIDI (fractional), NaN where the take is not voiced.
+
+/// seconds per frame
+pub const HOP: f64 = 0.01;
+/// a new semitone must last this long to start a note (shorter: a glide or an ornament)
+pub const MIN_HOLD: f64 = 0.06;
+/// shorter notes are joined to the one before when they touch, else dropped
+pub const MIN_NOTE: f64 = 0.05;
+/// a note's edits ramp in and out over this at its ends
+pub const RAMP: f64 = 0.03;
+/// frames: a note's drift is its pitch's mean over this window (about two periods of a 5-7 Hz vibrato); the rest of
+/// its movement is its modulation
+pub const DRIFT_WIN: usize = 35;
+/// a note's gain fades in and out over this at its ends
+pub const GAIN_RAMP: f64 = 0.01;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Note {
+    /// first frame and the frame after the last
+    pub a: usize,
+    pub b: usize,
+    /// the note's pitch as sung (MIDI): the median of its steadier middle
+    pub pitch: f64,
+    /// the edits: cents; modulation and drift as factors (1 as sung, 0 flat, 2 twice); gain in dB
+    pub shift: f64,
+    pub modulation: f64,
+    pub drift: f64,
+    pub gain: f64,
+}
+
+impl Note {
+    pub fn new(a: usize, b: usize, pitch: f64) -> Note {
+        Note { a, b, pitch, shift: 0.0, modulation: 1.0, drift: 1.0, gain: 0.0 }
+    }
+
+    /// whether the pitch is edited (the gain needs no resynthesis)
+    pub fn pitch_edited(&self) -> bool {
+        self.shift != 0.0 || self.modulation != 1.0 || self.drift != 1.0
+    }
+}
+
+/// Hz (0 or less: unvoiced) to MIDI (NaN unvoiced)
+pub fn to_midi(f0: &[f64]) -> Vec<f64> {
+    f0.iter().map(|&f| if f > 0.0 { 69.0 + 12.0 * (f / 440.0).log2() } else { f64::NAN }).collect()
+}
+
+fn median(v: &mut [f64]) -> f64 {
+    v.sort_by(|a, b| a.total_cmp(b));
+    let n = v.len();
+    if n % 2 == 1 { v[n / 2] } else { (v[n / 2 - 1] + v[n / 2]) / 2.0 }
+}
+
+/// The notes' frame ranges: each voiced run cut where the pitch moves to another semitone and stays there MIN_HOLD
+pub fn segment(midi: &[f64]) -> Vec<(usize, usize)> {
+    let n = midi.len();
+    // the nearest semitone per frame (-1 unvoiced), through a median of 5 (the edges mirrored)
+    let raw: Vec<i64> = midi.iter().map(|&m| if m.is_finite() { m.round_ties_even() as i64 } else { -1 }).collect();
+    let at = |i: i64| -> i64 {
+        let j = if i < 0 { -i - 1 } else if i >= n as i64 { 2 * n as i64 - i - 1 } else { i };
+        raw[j.clamp(0, n as i64 - 1) as usize]
+    };
+    let q: Vec<i64> = (0..n as i64)
+        .map(|i| {
+            let mut w = [at(i - 2), at(i - 1), at(i), at(i + 1), at(i + 2)];
+            w.sort();
+            w[2]
+        })
+        .collect();
+    let hold = (MIN_HOLD / HOP) as usize;
+    let mut out: Vec<(usize, usize)> = Vec::new();
+    let mut i = 0;
+    while i < n {
+        if q[i] < 0 {
+            i += 1;
+            continue;
+        }
+        let mut j = i;
+        while j < n && q[j] >= 0 {
+            j += 1;
+        }
+        let (mut a, mut cur, mut k) = (i, q[i], i);
+        while k < j {
+            if q[k] != cur {
+                let mut m = k;
+                while m < j && q[m] == q[k] {
+                    m += 1;
+                }
+                if m - k >= hold {
+                    out.push((a, k));
+                    a = k;
+                    cur = q[k];
+                }
+                k = m;
+            } else {
+                k += 1;
+            }
+        }
+        out.push((a, j));
+        i = j;
+    }
+    let mut merged: Vec<(usize, usize)> = Vec::new();
+    for (a, b) in out {
+        match merged.last_mut() {
+            Some(last) if ((b - a) as f64) * HOP < MIN_NOTE && last.1 == a => last.1 = b,
+            _ => merged.push((a, b)),
+        }
+    }
+    merged.into_iter().filter(|&(a, b)| ((b - a) as f64) * HOP >= MIN_NOTE).collect()
+}
+
+/// A note's pitch: the median of its middle (after the first 30 %, the attack's scoop), then of the frames within
+/// 50 cents of that
+pub fn note_pitch(midi: &[f64], a: usize, b: usize) -> f64 {
+    let from = a + (0.3 * (b - a) as f64) as usize;
+    let mut seg: Vec<f64> = midi[from..b].iter().copied().filter(|v| v.is_finite()).collect();
+    if seg.len() < 3 {
+        seg = midi[a..b].iter().copied().filter(|v| v.is_finite()).collect();
+    }
+    let c = median(&mut seg.clone());
+    let mut near: Vec<f64> = seg.iter().copied().filter(|v| (v - c).abs() < 0.5).collect();
+    if near.len() >= 3 { median(&mut near) } else { median(&mut seg) }
+}
+
+/// The notes of a pitch track
+pub fn notes(midi: &[f64]) -> Vec<Note> {
+    segment(midi).into_iter().map(|(a, b)| Note::new(a, b, note_pitch(midi, a, b))).collect()
+}
+
+/// A note's movement round its pitch (semitones per frame a..b, 0 where unvoiced) as (drift, modulation): the mean
+/// over DRIFT_WIN frames (those inside the note and voiced), and the rest
+pub fn split(midi: &[f64], a: usize, b: usize, pitch: f64) -> (Vec<f64>, Vec<f64>) {
+    let n = b - a;
+    let h = DRIFT_WIN / 2;
+    let (mut cs, mut cv) = (vec![0.0f64; n + 1], vec![0.0f64; n + 1]);
+    for i in 0..n {
+        let m = midi[a + i];
+        let v = m.is_finite();
+        cs[i + 1] = cs[i] + if v { m - pitch } else { 0.0 };
+        cv[i + 1] = cv[i] + if v { 1.0 } else { 0.0 };
+    }
+    let (mut drift, mut modulation) = (vec![0.0; n], vec![0.0; n]);
+    for i in 0..n {
+        let m = midi[a + i];
+        if !m.is_finite() {
+            continue;
+        }
+        let (lo, hi) = (i.saturating_sub(h), (i + h + 1).min(n));
+        drift[i] = (cs[hi] - cs[lo]) / (cv[hi] - cv[lo]).max(1e-9);
+        modulation[i] = m - pitch - drift[i];
+    }
+    (drift, modulation)
+}
+
+/// Cents per frame: each pitch-edited note's shift, plus its modulation and drift scaled, ramped over RAMP at its ends
+pub fn offsets(notes: &[Note], midi: &[f64]) -> Vec<f64> {
+    let n = midi.len();
+    let mut off = vec![0.0; n];
+    let rr = (RAMP / HOP) as usize;
+    for nt in notes {
+        let (a, b) = (nt.a, nt.b.min(n));
+        if !nt.pitch_edited() || b <= a {
+            continue;
+        }
+        let len = b - a;
+        let k = rr.min(len / 2);
+        let parts = (nt.modulation != 1.0 || nt.drift != 1.0).then(|| split(midi, a, b, nt.pitch));
+        for i in 0..len {
+            let mut shape: f64 = 1.0;
+            if k > 0 {
+                if i < k {
+                    shape = (i + 1) as f64 / k as f64;
+                }
+                if i >= len - k {
+                    shape = shape.min((len - i) as f64 / k as f64);
+                }
+            }
+            let mut c = nt.shift;
+            if let Some((drift, modulation)) = &parts {
+                c += 100.0 * ((nt.modulation - 1.0) * modulation[i] + (nt.drift - 1.0) * drift[i]);
+            }
+            off[a + i] += c * shape;
+        }
+    }
+    off
+}
+
+/// a frame as a sample index at `rate`
+pub fn frame_sample(frame: usize, rate: u32) -> usize {
+    (frame as f64 * HOP * rate as f64) as usize
+}
+
+/// The gain (linear) per sample over s0..s1 at `rate`: each note's dB, ramped over GAIN_RAMP at its ends
+pub fn gain_curve(notes: &[Note], rate: u32, s0: usize, s1: usize) -> Vec<f64> {
+    let mut db = vec![0.0; s1 - s0];
+    let r = ((GAIN_RAMP * rate as f64) as usize).max(1) as f64;
+    for nt in notes.iter().filter(|n| n.gain != 0.0) {
+        let (a, b) = (frame_sample(nt.a, rate), frame_sample(nt.b, rate));
+        for i in a.max(s0)..b.min(s1) {
+            let shape = (((i - a + 1) as f64) / r).min((b - i) as f64 / r).min(1.0);
+            db[i - s0] += nt.gain * shape;
+        }
+    }
+    db.into_iter().map(|g| 10f64.powf(g / 20.0)).collect()
+}

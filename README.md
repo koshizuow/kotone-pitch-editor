@@ -28,3 +28,11 @@ Tests:
 
 Needs: numpy, scipy, soundfile, librosa, torch, praat-parselmouth (GPL-3; P0 only, the Rust version will not use
 it), RVC's `rvc_rmvpe.py` and weights (MIT) — paths in `pe/analysis.py`.
+
+## Rust (the way forward; the web P0 above is frozen as the reference)
+
+`core/` (crate `pitch-core`): the notes from a pitch track and the edits as curves (offsets in cents per frame, the
+gain per sample), no audio I/O or window. `cargo test` compares it with the Python prototype on a real take
+(`tests/export_golden.py PROJECT_DIR core/tests/golden/lead.json`; the golden file is derived from a private recording
+and is not in the repository: without it that test is skipped).
+Next: PSOLA and the pitch tracker in Rust, then the native editor, then the VST3 + ARA plug-in.

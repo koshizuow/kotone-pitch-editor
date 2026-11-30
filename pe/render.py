@@ -33,9 +33,12 @@ def split(midi, nt):
     seg = midi[a:b] - nt['pitch']
     v = np.isfinite(seg)
     d = np.where(v, seg, 0.0)
-    k = np.ones(DRIFT_WIN)
-    num, den = np.convolve(d, k, 'same'), np.convolve(v.astype(float), k, 'same')
-    drift = np.where(v, num / np.maximum(den, 1e-9), 0.0)
+    # the mean over frames i-h .. i+h inside the note (np.convolve 'same' gave the wrong length for a note shorter
+    # than the window: such a note could not be edited)
+    h, n = DRIFT_WIN // 2, len(d)
+    cs, cv = np.r_[0, np.cumsum(d)], np.r_[0, np.cumsum(v.astype(float))]
+    lo, hi = np.maximum(np.arange(n) - h, 0), np.minimum(np.arange(n) + h + 1, n)
+    drift = np.where(v, (cs[hi] - cs[lo]) / np.maximum(cv[hi] - cv[lo], 1e-9), 0.0)
     return drift, np.where(v, d - drift, 0.0)
 
 
