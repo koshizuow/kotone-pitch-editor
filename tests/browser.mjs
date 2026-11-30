@@ -46,11 +46,18 @@ for (let k = 1; k <= 10; k++) await mouse('mouseMoved', pos.x, pos.y - pos.ppn -
 await mouse('mouseReleased', pos.x, pos.y - pos.ppn * 3);
 for (let i = 0; i < 80; i++) { await sleep(100); if ((await ev(`document.getElementById('status').textContent`)).startsWith('完成')) break; }
 out.mod_after_drag = await ev(`P.notes.find(n => n.id === ${pos.id}).mod`);
+// the gain tool: 4, a drag down of three semitones' distance gives -3 dB, and the render's level there drops 3 dB
+await key('4', 'Digit4'); await sleep(200);
+await mouse('mousePressed', pos.x, pos.y - pos.ppn);
+for (let k = 1; k <= 10; k++) await mouse('mouseMoved', pos.x, pos.y - pos.ppn + k * pos.ppn * 3 / 10);
+await mouse('mouseReleased', pos.x, pos.y + pos.ppn * 2);
+for (let i = 0; i < 80; i++) { await sleep(100); if ((await ev(`document.getElementById('status').textContent`)).startsWith('完成')) break; }
+out.gain_after_drag = await ev(`P.notes.find(n => n.id === ${pos.id}).gain`);
 out.tool_info = await ev(`document.getElementById('info').textContent`);
 await ev(`(() => { const n = P.notes.find(n => n.id === ${pos.id}); view.pps = 300; view.t0 = n.a * HOPF - 0.8; view.ppn = 30; view.top = n.pitch + 6; draw(); })()`);
 const png = await cdp('Page.captureScreenshot', { format: 'png' });
 writeFileSync(shot, Buffer.from(png.result.data, 'base64'));
 out.errors = errors;
-const good = out.ready && Math.abs(out.after_drag.lands_on - Math.round(out.after_drag.lands_on)) < 1e-6 && out.after_drag.shift !== 0 && out.after_drag.patch_max_diff > 0.001 && out.after_r === 0 && out.after_undo === out.after_drag.shift && out.mod_after_dblclick === 0 && Math.abs(out.mod_after_drag - 0.5) < 0.03 && !errors.length;
+const good = out.ready && Math.abs(out.after_drag.lands_on - Math.round(out.after_drag.lands_on)) < 1e-6 && out.after_drag.shift !== 0 && out.after_drag.patch_max_diff > 0.001 && out.after_r === 0 && out.after_undo === out.after_drag.shift && out.mod_after_dblclick === 0 && Math.abs(out.mod_after_drag - 0.5) < 0.03 && out.gain_after_drag === -3 && !errors.length;
 console.log(JSON.stringify(out, null, 1)); console.log(good ? 'PASS' : 'FAIL');
 br.kill(); process.exit(good ? 0 : 1);

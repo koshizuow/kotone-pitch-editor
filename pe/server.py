@@ -6,7 +6,7 @@ The project (DIR, default next to the take's name under the tmp folder) keeps pr
 shifts) and f0.npy; the analysis runs once. API:
   GET  /api/project              rate, length, the pitch track (MIDI per 10 ms), the notes, PSOLA coverage
   GET  /api/audio?which=orig|render[&s=&e=]   the take or the render, mono int16 little-endian, samples s..e
-  POST /api/notes {"notes": [{"id", "shift", "mod", "drift"}]}  new values (any of them); renders what changed;
+  POST /api/notes {"notes": [{"id", "shift", "mod", "drift", "gain"}]}  new values (any of them); renders what changed;
                                  {"changed": [[s, e]], ...}
   POST /api/save                 writes project.json
   GET  /api/export               the render as a 24-bit WAV at the take's rate"""
@@ -33,7 +33,7 @@ class Project:
             np.save(pf, self.f0)
             self.save()
         for n in self.notes:
-            n.setdefault('mod', 1.0); n.setdefault('drift', 1.0)
+            n.setdefault('mod', 1.0); n.setdefault('drift', 1.0); n.setdefault('gain', 0.0)
         self.r = render.Renderer(self.A, self.rate, analysis.to_midi(self.f0))
         self.r.render(self.notes)
         self.lock = threading.Lock()
@@ -58,9 +58,9 @@ class Project:
             by = {n['id']: n for n in self.notes}
             for it in items:
                 if it['id'] in by:
-                    for key in ('shift', 'mod', 'drift'):
+                    for key in ('shift', 'mod', 'drift', 'gain'):
                         if key in it:
-                            by[it['id']][key] = round(float(it[key]), 3 if key != 'shift' else 1)
+                            by[it['id']][key] = round(float(it[key]), 1 if key in ('shift', 'gain') else 3)
             changed = self.r.render(self.notes)
             return {'changed': [[int(a), int(b)] for a, b in changed], 'coverage': self.r.coverage}
 

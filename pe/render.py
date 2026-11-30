@@ -1,6 +1,7 @@
 """Notes -> audio, at the take's own sample rate.
 
-Each note's shift (cents), and its modulation and drift scaled (Melodyne's three pitch tools: the note's centre, its
+Each note's gain (dB, ramped over 10 ms at its ends; no PSOLA) is applied last. Each note's shift (cents), and its
+modulation and drift scaled (Melodyne's three pitch tools: the note's centre, its
 fast movement round its slow line, the slow line), become an offset curve over its frames, ramped over RAMP at its ends (between two touching
 notes the curve glides from one shift to the other). Every stretch of touching moved notes goes, with CONTEXT of the
 take round it, through Praat's PSOLA (overlap-add: the formants stay) with its pitch points moved by the curve. PSOLA
@@ -13,6 +14,8 @@ HOP = .01
 RAMP = .03
 SEARCH = .08              # s searched for each splice, before the first moved note and after the last (0.2 s let a
                           # splice land inside the note before, whose pitch then moved 10 c with PSOLA's own pitch)
+GAIN_RAMP = .01           # s: a note's gain fades in and out over this at its ends
+GAIN_RAMP_N = lambda rate: max(1, int(GAIN_RAMP * rate))
 CONTEXT = .4              # s of the take around a moved stretch given to PSOLA (its pitch analysis over a whole long
                           # phrase lost the periods of some notes, which then did not move: 2026-11-30, a note at
                           # 112 s in a 30 s phrase; over the note +-0.4 s they were all found)
@@ -93,7 +96,9 @@ class Renderer:
         """midi: the take's pitch (MIDI per frame, nan unvoiced), needed for the modulation and drift edits"""
         self.A, self.rate, self.midi = A, rate, midi
         self.n = int(len(A) / rate / HOP)
-        self.B = A.copy()
+        self.P = A.copy()          # the pitch edits (PSOLA spliced in)
+        self.B = A.copy()          # the output: P with each note's gain
+        self.gains = {}            # note id -> (first sample, end sample, dB) as last rendered
         self.ph = phrases(A, rate, self.n)
         self.off = np.zeros(self.n)
         # per note id: the share of its middle where PSOLA found periods (under 0.8 the move may not be heard)
@@ -110,7 +115,7 @@ class Renderer:
             s0, s1 = int(a * HOP * self.rate), min(len(self.A), int(b * HOP * self.rate))
             old = self.spliced.pop((a, b), [])
             for i0, i1 in old:
-                self.B[i0:i1] = self.A[i0:i1]
+                self.P[i0:i1] = self.A[i0:i1]
             new = []
             if np.any(off[a:b]):
                 new = self._phrase(a, b, s0, s1, off, [nt for nt in notes if is_edited(nt) and a <= nt['a'] < b])
@@ -121,7 +126,35 @@ class Renderer:
                 else:
                     changed.append(tuple(r))
         self.off = off
-        return changed
+        # the gains: the notes whose gain changed, and every range whose pitch changed, are P times the gain curve
+        gains = {nt['id']: (int(nt['a'] * HOP * self.rate), min(len(self.A), int(nt['b'] * HOP * self.rate)), float(nt.get('gain', 0.0)))
+                 for nt in notes if nt.get('gain', 0.0) or nt['id'] in self.gains}
+        redo = list(changed)
+        for i, g in gains.items():
+            if self.gains.get(i, (0, 0, 0.0))[2] != g[2]:
+                redo.append((max(0, g[0] - GAIN_RAMP_N(self.rate)), min(len(self.A), g[1] + GAIN_RAMP_N(self.rate))))
+        self.gains = {i: g for i, g in gains.items() if g[2]}
+        merged = []
+        for r in sorted(redo):
+            if merged and r[0] <= merged[-1][1]:
+                merged[-1] = (merged[-1][0], max(merged[-1][1], r[1]))
+            else:
+                merged.append(tuple(r))
+        for s0, s1 in merged:
+            self.B[s0:s1] = self.P[s0:s1] * self._gain(s0, s1)
+        return merged
+
+    def _gain(self, s0, s1):
+        """the gain (linear) per sample over [s0, s1): each note's dB, ramped over GAIN_RAMP at its ends"""
+        g = np.zeros(s1 - s0)
+        r = GAIN_RAMP_N(self.rate)
+        for a, b, db in self.gains.values():
+            if b <= s0 or a >= s1 or not db:
+                continue
+            idx = np.arange(max(a, s0), min(b, s1))
+            shape = np.minimum(1, np.minimum((idx - a + 1) / r, (b - idx) / r))
+            g[idx - s0] += db * shape
+        return 10 ** (g / 20)
 
     def _phrase(self, a, b, s0, s1, off, moved):
         """the moved notes of the phrase [s0, s1): each stretch of touching ones through PSOLA in its own window"""
@@ -182,7 +215,7 @@ class Renderer:
         i1 = best(fb, fb + int(SEARCH * rate), fb)
         if i1 <= i0 + w:
             return None
-        B = self.B
+        B = self.P
         B[i0:i0 + w] = A[i0:i0 + w] * (1 - ramp) + y[i0 - s0:i0 - s0 + w] * ramp
         B[i0 + w:i1] = y[i0 - s0 + w:i1 - s0]
         B[i1:i1 + w] = y[i1 - s0:i1 - s0 + w] * (1 - ramp) + A[i1:i1 + w] * ramp

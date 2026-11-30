@@ -8,7 +8,7 @@ Python on Linux; the editor is a web page served on the LAN. Plan and decisions:
 
 - `pe/analysis.py`: RMVPE pitch (10 ms), notes cut where the pitch settles on another semitone (MIN_HOLD 60 ms);
   each note's pitch is the median of its steadier middle. Chromatic, no key.
-- `pe/render.py`: each note's shift (cents), and its modulation and drift scaled (drift: its pitch's 350 ms moving
+- `pe/render.py`: each note's gain (dB, 10 ms ramps, no PSOLA) applied last; its shift (cents), and its modulation and drift scaled (drift: its pitch's 350 ms moving
   average; modulation: the rest), as an offset curve ramped 30 ms at its ends; each stretch of touching
   moved notes goes with 0.4 s of context through Praat's PSOLA at the take's own sample rate, and only the moved
   notes are spliced in, where the waveforms agree best (within 80 ms), with 10 ms crossfades. Everything else is the
@@ -16,13 +16,14 @@ Python on Linux; the editor is a web page served on the LAN. Plan and decisions:
   Per note it reports how much of the note PSOLA found periods for (under 80 % the move may not be heard).
 - `pe/server.py`: the project (notes, shifts, pitch track) and the API the page uses.
 - `web/index.html`: the piano roll, Melodyne-like (notes as blobs as thick as the take is loud; the take's pitch red, as
-  edited blue; notes coloured by how far they moved; three tools: pitch, vibrato (modulation), drift;
+  edited blue; notes coloured by how far they moved; four tools: pitch, vibrato (modulation), drift, gain;
   drag with semitone snap, Alt free; R resets, Ctrl+Z / Ctrl+Shift+Z; B switches between the take and the render).
 
 Tests:
 
     python tests/check_core.py TAKE.wav OUTDIR     # moved notes measured by RMVPE, neighbours unmoved, rest identical
     python tests/check_mod.py TAKE.wav             # vibrato flattened / doubled, drift taken out, measured
+    python tests/check_gain.py TAKE.wav            # +3 / -6 dB notes measured, the rest identical, back to 0 restores
     node tests/browser.mjs URL OUT.png              # headless Chromium (CDP): drag, snap, patch, R, undo, screenshot
 
 Needs: numpy, scipy, soundfile, librosa, torch, praat-parselmouth (GPL-3; P0 only, the Rust version will not use
