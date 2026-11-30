@@ -28,7 +28,9 @@ const UP: Color32 = Color32::from_rgb(0x4c, 0xc9, 0xf0);
 const DOWN: Color32 = Color32::from_rgb(0xff, 0xb4, 0x54);
 const SEL: Color32 = Color32::from_rgb(0xff, 0xf2, 0x75);
 const RULER: f32 = 22.0;
-const KEYS: f32 = 30.0;
+const KEYS: f32 = 46.0;
+const WHITE_KEY: Color32 = Color32::from_rgb(0xc9, 0xcd, 0xd6);
+const BLACK_KEY_TOP: Color32 = Color32::from_rgb(0x1b, 0x1e, 0x25);
 
 #[derive(Clone, Copy, PartialEq)]
 enum Tool {
@@ -566,10 +568,43 @@ impl App {
             }
             p.line_segment([Pos2::new(area.left(), y), Pos2::new(r.right(), y)], Stroke::new(if m.rem_euclid(12) == 11 { 1.0 } else { 0.5 }, GRID));
         }
-        p.rect_filled(Rect::from_min_max(Pos2::new(r.left(), area.top()), Pos2::new(area.left(), r.bottom())), 0.0, PANEL);
+        // the keyboard: one lane per semitone (the roll's rows), so the white keys are as wide as the lanes they cover:
+        // their own and half of a black neighbour's; the black keys 60 % long on their lanes; the keys of the
+        // selected notes lit
+        let keys = Rect::from_min_max(Pos2::new(r.left(), area.top()), Pos2::new(area.left(), r.bottom()));
+        let kp = p.with_clip_rect(keys);
+        kp.rect_filled(keys, 0.0, WHITE_KEY);
+        let black = |m: i64| [1, 3, 6, 8, 10].contains(&m.rem_euclid(12));
+        let lit: std::collections::HashSet<i64> = self.sel.iter().filter_map(|i| self.notes.get(*i)).map(|n| (n.pitch + n.shift / 100.0).round() as i64).collect();
         for m in m_lo..=m_hi {
-            if m.rem_euclid(12) == 0 {
-                p.text(Pos2::new(r.left() + 5.0, y_of(m as f64)), egui::Align2::LEFT_CENTER, format!("C{}", m / 12 - 1), egui::FontId::monospace(10.0), MUTED);
+            let (top_y, bottom_y) = (y_of(m as f64 + 0.5), y_of(m as f64 - 0.5));
+            if !black(m) {
+                // a white key reaches into the black lanes beside it
+                let up = if black(m + 1) { y_of(m as f64 + 1.0) } else { top_y };
+                let down = if black(m - 1) { y_of(m as f64 - 1.0) } else { bottom_y };
+                if lit.contains(&m) {
+                    kp.rect_filled(Rect::from_min_max(Pos2::new(keys.left(), up), Pos2::new(keys.right(), down)), 0.0, ACCENT.gamma_multiply(0.55));
+                }
+                kp.line_segment([Pos2::new(keys.left(), down), Pos2::new(keys.right(), down)], Stroke::new(1.0, Color32::from_rgb(0x8a, 0x90, 0x9c)));
+            }
+        }
+        for m in m_lo..=m_hi {
+            if black(m) {
+                let rect = Rect::from_min_max(Pos2::new(keys.left(), y_of(m as f64 + 0.5)), Pos2::new(keys.left() + keys.width() * 0.6, y_of(m as f64 - 0.5)));
+                kp.rect_filled(rect.shrink2(Vec2::new(0.0, 0.5)), 2.0, if lit.contains(&m) { ACCENT } else { BLACK_KEY_TOP });
+            }
+        }
+        kp.line_segment([Pos2::new(keys.right() - 0.5, keys.top()), Pos2::new(keys.right() - 0.5, keys.bottom())], Stroke::new(1.0, GRID));
+        // the names with their octave (middle C, MIDI 60, is C4): every white key when the lanes are tall enough, C
+        // and F when less, only C when small
+        let names = ["C", "C♯", "D", "D♯", "E", "F", "F♯", "G", "G♯", "A", "A♯", "B"];
+        for m in m_lo..=m_hi {
+            let pc = m.rem_euclid(12);
+            let show = if ppn >= 14.0 { !black(m) } else if ppn >= 7.0 { pc == 0 || pc == 5 } else { pc == 0 };
+            if show {
+                let col = if pc == 0 { Color32::from_rgb(0x15, 0x17, 0x1c) } else { Color32::from_rgb(0x4a, 0x50, 0x5c) };
+                let size = if pc == 0 { 10.5 } else { 9.5 };
+                kp.text(Pos2::new(keys.right() - 4.0, y_of(m as f64)), egui::Align2::RIGHT_CENTER, format!("{}{}", names[pc as usize], m.div_euclid(12) - 1), egui::FontId::monospace(size), col);
             }
         }
         // ruler
