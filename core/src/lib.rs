@@ -4,6 +4,9 @@
 //!
 //! Frames are 10 ms (HOP). Pitch is MIDI (fractional), NaN where the take is not voiced.
 
+pub mod psola;
+pub mod render;
+
 /// seconds per frame
 pub const HOP: f64 = 0.01;
 /// a new semitone must last this long to start a note (shorter: a glide or an ornament)

@@ -70,6 +70,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "pe-cli"
+version = "0.1.0"
+dependencies = [
+ "hound",
+ "pitch-core",
+ "serde_json",
+]
+
+[[package]]
 name = "pitch-core"
 version = "0.1.0"
 dependencies = [

@@ -40,3 +40,9 @@ Next: PSOLA and the pitch tracker in Rust, then the native editor, then the VST3
 `track/` (crate `pitch-track`): audio to f0 with RMVPE; the resampler, log mel and decoding in Rust, the network
 through ncnn (`NCNN_DIR`, an install prefix; models: `rmvpe.ncnn.param/.bin` from `tools/export_rmvpe_ncnn.py`).
 `pe-f0 TAKE.wav MODEL_DIR OUT.f64 [THREADS]`, checked with `tests/compare_f0.py OUT.f64 PROTOTYPE_f0.npy`.
+
+`core/src/psola.rs`, `render.rs`: our own TD-PSOLA (pitch marks from the take's f0 track, two-Hann-half grains, cubic
+reads, window-sum normalised) and the renderer (spans with context, exact entry, best-agreement exit splice, gains).
+`pe-render TAKE.wav F0.f64 EDITS.json OUT.wav` (crate `cli`); `tests/check_rust_render.py` measures it with RMVPE next
+to the Praat prototype, `tests/quality.py` compares HNR and the spectral envelope; `core/tests/psola.rs` runs on a
+made voice.

@@ -1,0 +1,70 @@
+//! PSOLA on a made voice (a 220 Hz pulse train through two resonances, 48 kHz), so it runs without a recording
+use pitch_core::*;
+
+fn voice(rate: u32, secs: f64, hz: f64) -> Vec<f64> {
+    let n = (secs * rate as f64) as usize;
+    let mut x = vec![0.0; n];
+    let period = rate as f64 / hz;
+    let mut t = 0.0;
+    while (t as usize) < n {
+        x[t as usize] = 1.0;
+        t += period;
+    }
+    // two resonators (700 Hz and 1200 Hz), as formants
+    for (f, bw) in [(700.0, 90.0), (1200.0, 110.0)] {
+        let r = (-std::f64::consts::PI * bw / rate as f64).exp();
+        let (a1, a2) = (2.0 * r * (2.0 * std::f64::consts::PI * f / rate as f64).cos(), -r * r);
+        let (mut y1, mut y2) = (0.0, 0.0);
+        for v in x.iter_mut() {
+            let y = *v + a1 * y1 + a2 * y2;
+            y2 = y1;
+            y1 = y;
+            *v = y;
+        }
+    }
+    let peak = x.iter().fold(0f64, |m, v| m.max(v.abs()));
+    x.iter().map(|v| v / peak * 0.5).collect()
+}
+
+/// the period (samples) by autocorrelation round `at`
+fn period(x: &[f64], at: usize, lo: usize, hi: usize) -> f64 {
+    let w = 4096;
+    let c = |lag: usize| -> f64 { (0..w).map(|i| x[at + i] * x[at + i + lag]).sum() };
+    let best = (lo..hi).max_by(|a, b| c(*a).total_cmp(&c(*b))).unwrap();
+    // a parabola through the peak and its neighbours
+    let (l, m, r) = (c(best - 1), c(best), c(best + 1));
+    best as f64 + 0.5 * (l - r) / (l - 2.0 * m + r)
+}
+
+#[test]
+fn nothing_moved_is_the_take() {
+    let rate = 48000;
+    let x = voice(rate, 2.0, 220.0);
+    let f0 = vec![220.0; 200];
+    let y = psola::shift(&x, rate, &f0, &vec![0.0; 200], 4800, 91200);
+    // inside (the first and last marks have no neighbour grain)
+    let worst = (2000..y.len() - 2000).map(|i| (y[i] - x[4800 + i]).abs()).fold(0.0, f64::max);
+    assert!(worst < 1e-12, "differs by {worst}");
+}
+
+#[test]
+fn a_note_moves_by_its_shift_and_the_rest_stays() {
+    let rate = 48000;
+    let x = voice(rate, 3.0, 220.0);
+    let f0 = vec![220.0; 300];
+    let midi = to_midi(&f0);
+    for cents in [100.0, -100.0, 300.0, -37.0] {
+        let mut n = Note::new(100, 200, midi[0]);
+        n.shift = cents;
+        let (y, changed) = render::render(&x, rate, &f0, &midi, &[n]);
+        // 1.3 s, inside the note; searched round the wanted period (an autocorrelation also peaks at twice the period)
+        let want = 48000.0 / 220.0 / 2f64.powf(cents / 1200.0);
+        let p = period(&y, 62400, (0.7 * want) as usize, (1.4 * want) as usize);
+        let got = 1200.0 * (rate as f64 / 220.0 / p).log2();
+        assert!((got - cents).abs() < 3.0, "{cents} c: measured {got:.1} c");
+        assert_eq!(changed.len(), 1);
+        let (a, b) = changed[0];
+        assert!(a >= 48000 - 2400 && b <= 96000 + (render::SEARCH * 48000.0) as usize + 1000, "changed {a}..{b}");
+        assert!(x[..a] == y[..a] && x[b..] == y[b..], "{cents} c: the take outside the changed range");
+    }
+}
