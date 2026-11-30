@@ -31,7 +31,7 @@ fn main() {
         done.push(serde_json::json!({"a": n.a, "b": n.b, "pitch": n.pitch, "shift": n.shift, "mod": n.modulation, "drift": n.drift, "gain": n.gain}));
     }
     let t = std::time::Instant::now();
-    let (y, changed) = render::render(&x, spec.sample_rate, &f0, &midi, &ns);
+    let (y, changed) = render::render(&x, spec.sample_rate, &f0, &midi, &ns, &[]);
     let secs = t.elapsed().as_secs_f64();
     let mut w = hound::WavWriter::create(&a[4], hound::WavSpec { channels: 1, sample_rate: spec.sample_rate, bits_per_sample: 32, sample_format: hound::SampleFormat::Float }).unwrap();
     for v in &y {

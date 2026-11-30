@@ -210,6 +210,46 @@ pub fn gain_curve(notes: &[Note], rate: u32, s0: usize, s1: usize) -> Vec<f64> {
     db.into_iter().map(|g| 10f64.powf(g / 20.0)).collect()
 }
 
+/// A soft push on the pitch (the sixth tool): `cents` at frame `at`, falling away to both sides as a Gaussian of
+/// `sigma` frames, nothing beyond 3 sigma. Added to the notes' offsets, so the take's own movement stays.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Bump {
+    pub at: f64,
+    pub sigma: f64,
+    pub cents: f64,
+}
+
+impl Bump {
+    /// the frames it reaches: first and the one after the last
+    pub fn span(&self, frames: usize) -> (usize, usize) {
+        (((self.at - 3.0 * self.sigma).floor().max(0.0)) as usize, (((self.at + 3.0 * self.sigma).ceil() + 1.0).max(0.0) as usize).min(frames))
+    }
+
+    /// cents at frame `f`: the Gaussian lowered so it is exactly 0 at 3 sigma (no step where it ends)
+    pub fn at_frame(&self, f: f64) -> f64 {
+        let u = (f - self.at) / self.sigma.max(1e-6);
+        if u.abs() >= 3.0 {
+            return 0.0;
+        }
+        let edge = (-4.5f64).exp();
+        self.cents * ((-0.5 * u * u).exp() - edge) / (1.0 - edge)
+    }
+}
+
+/// The notes' offsets plus the bumps' (on voiced frames only)
+pub fn offsets_with(notes: &[Note], bumps: &[Bump], midi: &[f64]) -> Vec<f64> {
+    let mut off = offsets(notes, midi);
+    for b in bumps.iter().filter(|b| b.cents != 0.0) {
+        let (lo, hi) = b.span(midi.len());
+        for f in lo..hi {
+            if midi[f].is_finite() {
+                off[f] += b.at_frame(f as f64);
+            }
+        }
+    }
+    off
+}
+
 /// The frame inside a note where it is best cut by itself: where its pitch (median of 3) steps most between
 /// neighbouring frames, if that step is at least half a semitone; else its middle. None if the note is under 4 frames.
 pub fn cut_point(midi: &[f64], n: &Note) -> Option<usize> {

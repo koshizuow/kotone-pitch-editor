@@ -48,6 +48,6 @@ to the Praat prototype, `tests/quality.py` compares HNR and the spectral envelop
 made voice.
 
 `app/` (crate `pitch-editor`): the native window (egui / eframe), look C. `./run.sh TAKE.wav`. Tools 1 pitch,
-2 vibrato, 3 drift, 4 gain, 5 scissors; X cut (Shift+X at the playhead), J join, R reset, arrows, Ctrl+Z, Space,
+2 vibrato, 3 drift, 4 gain, 5 scissors, 6 push (a Gaussian push on the pitch; [ ] its width); X cut (Shift+X at the playhead), J join, R reset, arrows, Ctrl+Z, Space,
 B. Playback pipes the samples to `aplay` for now. `tests/app_shot.sh TAKE.wav OUT.png` opens it on a virtual
 screen with a demo edit and checks the picture.

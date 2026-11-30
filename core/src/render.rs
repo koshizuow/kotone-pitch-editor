@@ -1,23 +1,25 @@
-//! The notes' edits applied to a take: each stretch of touching pitch-edited notes through PSOLA with CONTEXT round
+//! The notes' edits and the bumps applied to a take: each stretch of touching pitch-edited notes (or a bump's reach) through PSOLA with CONTEXT round
 //! it, spliced back where it has to be (entering is exact: nothing is moved before the first note; leaving, the
 //! output is the take a part of a period off, so the splice is put where the two agree best within SEARCH, with a
 //! short crossfade); then each note's gain. Everything else is the take, sample for sample.
-use crate::{frame_sample, gain_curve, offsets, psola, Note, HOP};
+use crate::{frame_sample, gain_curve, offsets_with, psola, Bump, Note, HOP};
 
 pub const CONTEXT: f64 = 0.4;
 pub const SEARCH: f64 = 0.08;
 const FADE: f64 = 0.01;
 
 /// The rendered take and the sample ranges that differ from it through pitch edits
-pub fn render(x: &[f64], rate: u32, f0: &[f64], midi: &[f64], notes: &[Note]) -> (Vec<f64>, Vec<(usize, usize)>) {
-    let off = offsets(notes, midi);
+pub fn render(x: &[f64], rate: u32, f0: &[f64], midi: &[f64], notes: &[Note], bumps: &[Bump]) -> (Vec<f64>, Vec<(usize, usize)>) {
+    let off = offsets_with(notes, bumps, midi);
     let mut out = x.to_vec();
     let r = rate as f64;
     let mut spans: Vec<(usize, usize)> = Vec::new();
-    let mut edited: Vec<&Note> = notes.iter().filter(|n| n.pitch_edited()).collect();
-    edited.sort_by_key(|n| n.a);
-    for n in edited {
-        let (fa, fb) = (frame_sample(n.a, rate), frame_sample(n.b, rate).min(x.len()));
+    // the stretches to resynthesise: the pitch-edited notes and the bumps' reach, in frames
+    let mut edited: Vec<(usize, usize)> = notes.iter().filter(|n| n.pitch_edited()).map(|n| (n.a, n.b)).collect();
+    edited.extend(bumps.iter().filter(|b| b.cents != 0.0).map(|b| b.span(midi.len())).filter(|(a, b)| b > a));
+    edited.sort();
+    for (a, b) in edited {
+        let (fa, fb) = (frame_sample(a, rate), frame_sample(b, rate).min(x.len()));
         match spans.last_mut() {
             Some(last) if fa <= last.1 + (0.02 * r) as usize => last.1 = last.1.max(fb),
             _ => spans.push((fa, fb)),

@@ -56,7 +56,7 @@ fn a_note_moves_by_its_shift_and_the_rest_stays() {
     for cents in [100.0, -100.0, 300.0, -37.0] {
         let mut n = Note::new(100, 200, midi[0]);
         n.shift = cents;
-        let (y, changed) = render::render(&x, rate, &f0, &midi, &[n]);
+        let (y, changed) = render::render(&x, rate, &f0, &midi, &[n], &[]);
         // 1.3 s, inside the note; searched round the wanted period (an autocorrelation also peaks at twice the period)
         let want = 48000.0 / 220.0 / 2f64.powf(cents / 1200.0);
         let p = period(&y, 62400, (0.7 * want) as usize, (1.4 * want) as usize);
@@ -85,4 +85,29 @@ fn a_note_cut_and_joined_again() {
     // a steady note is cut in its middle
     let flat = vec![60.0; 30];
     assert_eq!(cut_point(&flat, &Note::new(0, 30, 60.0)), Some(15));
+}
+
+/// a soft push: the pitch at its centre moves by its cents, half a sigma away by less, and outside its reach (and
+/// the splice after it) the render is the take
+#[test]
+fn a_bump_pushes_the_pitch_where_it_is() {
+    let rate = 48000;
+    let x = voice(rate, 3.0, 220.0);
+    let f0 = vec![220.0; 300];
+    let midi = to_midi(&f0);
+    let b = Bump { at: 150.0, sigma: 15.0, cents: 60.0 };
+    assert!((b.at_frame(150.0) - 60.0).abs() < 1e-9 && b.at_frame(195.0) == 0.0 && b.at_frame(194.0).abs() < 1.0);
+    let off = offsets_with(&[], &[b.clone()], &midi);
+    assert!(off[150] == 60.0 && off[100] == 0.0 && off[200] == 0.0);
+    let (y, changed) = render::render(&x, rate, &f0, &midi, &[], &[b]);
+    let cents = |at: usize| 1200.0 * (48000.0 / 220.0 / period(&y, at, 150, 300)).log2();
+    // autocorrelation over 4096 samples (85 ms) averages the push round the centre: a little under 60
+    let mid = cents(72000 - 2048);
+    assert!(mid > 45.0 && mid < 61.0, "at the centre {mid:.1} c");
+    let side = cents(72000 + 14400 - 2048); // 2 sigma on
+    assert!(side > 2.0 && side < 20.0, "2 sigma away {side:.1} c");
+    assert_eq!(changed.len(), 1);
+    let (a, e) = changed[0];
+    assert!(a >= 105 * 480 - 2400 && e <= 196 * 480 + (render::SEARCH * 48000.0) as usize + 1000, "changed {a}..{e}");
+    assert!(x[..a] == y[..a] && x[e..] == y[e..]);
 }

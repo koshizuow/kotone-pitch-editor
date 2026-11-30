@@ -5,7 +5,8 @@
 //! MODEL_DIR (or PE_MODELS) holds rmvpe.ncnn.param / .bin. The f0 is kept in the cache folder per take.
 //! PE_SHOT=FILE: once the take shows, the window's pixels to FILE (a line `PE1 w h`, then RGBA) and quit;
 //! PE_DEMO=SECONDS: the note there up a semitone and selected (both for the tests).
-//! Tools: 1 pitch, 2 vibrato, 3 drift, 4 gain, 5 scissors. Look: direction C (near black, the notes as contours).
+//! Tools: 1 pitch, 2 vibrato, 3 drift, 4 gain, 5 scissors, 6 push (a soft, Gaussian push on the pitch: drag on the
+//! curve; [ and ] its width; Delete removes the selected one). Look: direction C (near black, the notes as contours).
 use eframe::egui::{self, Color32, Key, Pos2, Rect, Sense, Stroke, Vec2};
 use pitch_core::*;
 use std::collections::BTreeSet;
@@ -35,6 +36,8 @@ enum Tool {
     Drift,
     Gain,
     Scissors,
+    /// a soft push on the pitch where the mouse is (a Bump)
+    Push,
 }
 
 struct Take {
@@ -74,8 +77,15 @@ struct App {
     pps: f64,
     top: f64,
     ppn: f64,
-    undo: Vec<Vec<Note>>,
-    redo: Vec<Vec<Note>>,
+    undo: Vec<(Vec<Note>, Vec<Bump>)>,
+    redo: Vec<(Vec<Note>, Vec<Bump>)>,
+    bumps: Vec<Bump>,
+    sel_bump: Option<usize>,
+    /// the width new bumps get (frames; [ and ] change it, and the selected bump's)
+    bump_sigma: f64,
+    /// a bump being dragged: the bumps before, where the mouse went down, the bump's cents and place then, and
+    /// whether it was made by this drag (then only its height follows the mouse)
+    bump_drag: Option<(Vec<Bump>, Pos2, f64, f64, bool)>,
     playhead: f64,
     play: Option<Play>,
     drag: Option<Drag>,
@@ -173,6 +183,10 @@ impl App {
             ppn: 18.0,
             undo: Vec::new(),
             redo: Vec::new(),
+            bumps: Vec::new(),
+            sel_bump: None,
+            bump_sigma: 8.0,
+            bump_drag: None,
             playhead: 0.0,
             play: None,
             drag: None,
@@ -184,7 +198,7 @@ impl App {
     fn render(&mut self) {
         let Some(t) = &self.take else { return };
         let started = std::time::Instant::now();
-        let (y, changed) = render::render(&t.x, t.rate, &t.f0, &t.midi, &self.notes);
+        let (y, changed) = render::render(&t.x, t.rate, &t.f0, &t.midi, &self.notes, &self.bumps);
         self.rendered = y;
         self.status = format!("渲染完成（{} 段，{:.0} ms）", changed.len(), started.elapsed().as_secs_f64() * 1000.0);
         if self.play.is_some() && !self.listen_take {
@@ -198,10 +212,20 @@ impl App {
         if before == self.notes {
             return;
         }
-        self.undo.push(before);
+        self.undo.push((before, self.bumps.clone()));
         if self.undo.len() > 500 {
             self.undo.remove(0);
         }
+        self.redo.clear();
+        self.render();
+    }
+
+    /// the bumps changed from `before`
+    fn commit_bumps(&mut self, before: Vec<Bump>) {
+        if before == self.bumps {
+            return;
+        }
+        self.undo.push((self.notes.clone(), before));
         self.redo.clear();
         self.render();
     }
@@ -248,7 +272,7 @@ impl App {
 
     fn value(n: &Note, tool: Tool) -> f64 {
         match tool {
-            Tool::Pitch | Tool::Scissors => n.shift,
+            Tool::Pitch | Tool::Scissors | Tool::Push => n.shift,
             Tool::Vibrato => n.modulation,
             Tool::Drift => n.drift,
             Tool::Gain => n.gain,
@@ -257,7 +281,7 @@ impl App {
 
     fn set(n: &mut Note, tool: Tool, v: f64) {
         match tool {
-            Tool::Pitch | Tool::Scissors => n.shift = (v * 10.0).round() / 10.0,
+            Tool::Pitch | Tool::Scissors | Tool::Push => n.shift = (v * 10.0).round() / 10.0,
             Tool::Vibrato => n.modulation = (v.clamp(0.0, 3.0) * 100.0).round() / 100.0,
             Tool::Drift => n.drift = (v.clamp(0.0, 3.0) * 100.0).round() / 100.0,
             Tool::Gain => n.gain = (v.clamp(-24.0, 12.0) * 2.0).round() / 2.0,
@@ -320,7 +344,7 @@ impl App {
     fn keys(&mut self, ctx: &egui::Context) {
         let (mut pressed, mods) = (Vec::new(), ctx.input(|i| i.modifiers));
         ctx.input(|i| {
-            for k in [Key::Space, Key::Enter, Key::B, Key::R, Key::X, Key::J, Key::Z, Key::Y, Key::A, Key::Escape, Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::ArrowUp, Key::ArrowDown, Key::ArrowLeft, Key::ArrowRight] {
+            for k in [Key::Space, Key::Enter, Key::B, Key::R, Key::X, Key::J, Key::Z, Key::Y, Key::A, Key::Escape, Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6, Key::Delete, Key::Backspace, Key::OpenBracket, Key::CloseBracket, Key::ArrowUp, Key::ArrowDown, Key::ArrowLeft, Key::ArrowRight] {
                 if i.key_pressed(k) {
                     pressed.push(k);
                 }
@@ -354,14 +378,31 @@ impl App {
                 Key::Num3 => self.tool = Tool::Drift,
                 Key::Num4 => self.tool = Tool::Gain,
                 Key::Num5 => self.tool = Tool::Scissors,
+                Key::Num6 => self.tool = Tool::Push,
+                Key::Delete | Key::Backspace | Key::R if self.sel_bump.is_some() => {
+                    let before = self.bumps.clone();
+                    self.bumps.remove(self.sel_bump.take().unwrap());
+                    self.commit_bumps(before);
+                }
+                Key::OpenBracket | Key::CloseBracket => {
+                    let k2 = if k == Key::CloseBracket { 1.25 } else { 0.8 };
+                    self.bump_sigma = (self.bump_sigma * k2).clamp(2.0, 80.0);
+                    if let Some(i) = self.sel_bump {
+                        let before = self.bumps.clone();
+                        self.bumps[i].sigma = (self.bumps[i].sigma * k2).clamp(2.0, 80.0);
+                        self.bump_sigma = self.bumps[i].sigma;
+                        self.commit_bumps(before);
+                    }
+                }
                 Key::Escape => self.sel.clear(),
                 Key::A if mods.command => self.sel = (0..self.notes.len()).collect(),
                 Key::Z if mods.command && mods.shift => self.redo_step(),
                 Key::Y if mods.command => self.redo_step(),
                 Key::Z if mods.command => {
-                    if let Some(prev) = self.undo.pop() {
-                        self.redo.push(std::mem::replace(&mut self.notes, prev));
+                    if let Some((n, b)) = self.undo.pop() {
+                        self.redo.push((std::mem::replace(&mut self.notes, n), std::mem::replace(&mut self.bumps, b)));
                         self.sel.clear();
+                        self.sel_bump = None;
                         self.render();
                     }
                 }
@@ -413,9 +454,10 @@ impl App {
     }
 
     fn redo_step(&mut self) {
-        if let Some(next) = self.redo.pop() {
-            self.undo.push(std::mem::replace(&mut self.notes, next));
+        if let Some((n, b)) = self.redo.pop() {
+            self.undo.push((std::mem::replace(&mut self.notes, n), std::mem::replace(&mut self.bumps, b)));
             self.sel.clear();
+            self.sel_bump = None;
             self.render();
         }
     }
@@ -486,7 +528,7 @@ impl App {
             clip.line_segment([Pos2::new(x_of(n.a as f64), yc), Pos2::new(x_of(n.b as f64), yc)], Stroke::new(0.5, col.gamma_multiply(0.35)));
         }
         // the pitch: the take's, and as edited
-        let off = offsets(&self.notes, &t.midi);
+        let off = offsets_with(&self.notes, &self.bumps, &t.midi);
         for moved in [false, true] {
             let mut run: Vec<Pos2> = Vec::new();
             let flush = |run: &mut Vec<Pos2>| {
@@ -504,6 +546,19 @@ impl App {
                 run.push(Pos2::new(x_of(f as f64), y_of(v + if moved { off[f] / 100.0 } else { 0.0 })));
             }
             flush(&mut run);
+        }
+        // the bumps: a handle on the edited pitch at each one's centre, a bar as wide as its sigma each side
+        let handle = |b: &Bump| -> Option<Pos2> {
+            let f = (b.at.round() as usize).min(t.midi.len().saturating_sub(1));
+            t.midi[f].is_finite().then(|| Pos2::new(x_of(b.at), y_of(t.midi[f] + off[f] / 100.0)))
+        };
+        let handles: Vec<Option<Pos2>> = self.bumps.iter().map(handle).collect();
+        for (i, (b, h)) in self.bumps.iter().zip(&handles).enumerate() {
+            let Some(h) = *h else { continue };
+            let col = if self.sel_bump == Some(i) { SEL } else { ACCENT };
+            let w = (b.sigma * HOP * pps) as f32;
+            clip.line_segment([Pos2::new(h.x - w, h.y), Pos2::new(h.x + w, h.y)], Stroke::new(1.0, col.gamma_multiply(0.6)));
+            clip.add(egui::Shape::convex_polygon(vec![Pos2::new(h.x, h.y - 5.0), Pos2::new(h.x + 5.0, h.y), Pos2::new(h.x, h.y + 5.0), Pos2::new(h.x - 5.0, h.y)], col, Stroke::NONE));
         }
         let now = self.now();
         let px = x_of(now / HOP);
@@ -531,6 +586,12 @@ impl App {
             }
         }
         let pos = resp.interact_pointer_pos();
+        // taken from the take before the mouse changes anything
+        let n_frames = t.midi.len();
+        let voiced_there = pos.is_some_and(|c| {
+            let f = (t_of(c.x) / HOP).round();
+            f >= 0.0 && (f as usize) < n_frames && t.midi[f as usize].is_finite()
+        });
         if let (true, Some(c)) = (resp.clicked() || resp.drag_started(), pos) {
             if c.y < area.top() {
                 let playing = self.play.is_some();
@@ -540,7 +601,28 @@ impl App {
                     self.start(self.playhead);
                 }
             } else if resp.drag_started_by(egui::PointerButton::Middle) {
+            } else if self.tool == Tool::Push {
+                // on a handle: that bump (a drag moves it); elsewhere on a voiced frame: a drag makes one there
+                self.sel.clear();
+                let hit = handles.iter().position(|h| h.is_some_and(|h| h.distance(c) <= 9.0));
+                let f = (t_of(c.x) / HOP).round();
+                match hit {
+                    Some(i) => {
+                        self.sel_bump = Some(i);
+                        if resp.drag_started() {
+                            self.bump_drag = Some((self.bumps.clone(), c, self.bumps[i].cents, self.bumps[i].at, false));
+                        }
+                    }
+                    None if resp.drag_started() && voiced_there => {
+                        let before = self.bumps.clone();
+                        self.bumps.push(Bump { at: f, sigma: self.bump_sigma, cents: 0.0 });
+                        self.sel_bump = Some(self.bumps.len() - 1);
+                        self.bump_drag = Some((before, c, 0.0, f, true));
+                    }
+                    None => self.sel_bump = None,
+                }
             } else {
+                self.sel_bump = None;
                 let hit = self.note_at(t_of(c.x), m_of(c.y));
                 match hit {
                     Some(i) if self.tool == Tool::Scissors => {
@@ -570,7 +652,7 @@ impl App {
                 }
             }
         }
-        if resp.double_clicked() && self.tool != Tool::Pitch && self.tool != Tool::Scissors {
+        if resp.double_clicked() && !matches!(self.tool, Tool::Pitch | Tool::Scissors | Tool::Push) {
             if let Some(i) = pos.and_then(|c| self.note_at(t_of(c.x), m_of(c.y))) {
                 let before = self.notes.clone();
                 let to = if self.tool == Tool::Gain { 0.0 } else if App::value(&self.notes[i], self.tool) == 0.0 { 1.0 } else { 0.0 };
@@ -601,14 +683,29 @@ impl App {
                     }
                     Tool::Vibrato | Tool::Drift => v0 + dm * 0.25,
                     Tool::Gain => v0 + dm,
-                    Tool::Scissors => v0,
+                    Tool::Scissors | Tool::Push => v0,
                 };
                 App::set(&mut self.notes[k], self.tool, v);
+            }
+        }
+        if let (Some((_, c0, cents0, at0, made)), Some(c), Some(i)) = (&self.bump_drag, pos, self.sel_bump) {
+            let frames = n_frames as f64;
+            self.bumps[i].cents = ((cents0 + (c0.y - c.y) as f64 / self.ppn * 100.0) * 10.0).round() / 10.0;
+            if !made {
+                self.bumps[i].at = (at0 + (c.x - c0.x) as f64 / self.pps / HOP).clamp(0.0, frames - 1.0);
             }
         }
         if resp.drag_stopped() {
             if let Some(d) = self.drag.take() {
                 self.commit(d.before);
+            }
+            if let Some((before, ..)) = self.bump_drag.take() {
+                // a push of nothing is not kept
+                if let Some(i) = self.sel_bump.filter(|i| self.bumps[*i].cents == 0.0) {
+                    self.bumps.remove(i);
+                    self.sel_bump = None;
+                }
+                self.commit_bumps(before);
             }
         }
     }
@@ -637,6 +734,9 @@ impl eframe::App for App {
                             if let Some(i) = self.notes.iter().position(|n| (n.a as f64 * HOP..n.b as f64 * HOP).contains(&at)) {
                                 let before = self.notes.clone();
                                 self.notes[i].shift = ((self.notes[i].pitch.round() + 1.0 - self.notes[i].pitch) * 1000.0).round() / 10.0;
+                                if let Some(n) = self.notes.get(i + 2) {
+                                    self.bumps.push(Bump { at: (n.a + n.b) as f64 / 2.0, sigma: 12.0, cents: 70.0 });
+                                }
                                 if let Some(n) = self.notes.get_mut(i + 3) {
                                     n.shift = -40.0;
                                 }
@@ -673,7 +773,7 @@ impl eframe::App for App {
                     None => self.name.clone(),
                 }).color(MUTED).monospace());
                 ui.add_space(16.0);
-                for (tool, label) in [(Tool::Pitch, "1 音高"), (Tool::Vibrato, "2 顫音"), (Tool::Drift, "3 漂移"), (Tool::Gain, "4 音量"), (Tool::Scissors, "5 切分")] {
+                for (tool, label) in [(Tool::Pitch, "1 音高"), (Tool::Vibrato, "2 顫音"), (Tool::Drift, "3 漂移"), (Tool::Gain, "4 音量"), (Tool::Scissors, "5 切分"), (Tool::Push, "6 推拉")] {
                     ui.selectable_value(&mut self.tool, tool, label);
                 }
                 ui.add_space(16.0);
@@ -727,6 +827,10 @@ impl eframe::App for App {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let text = match &one {
                         Some(n) => format!("原唱 {}  {:.2}–{:.2} s", name(n.pitch), n.a as f64 * HOP, n.b as f64 * HOP),
+                        None if self.sel_bump.is_some() => {
+                            let b = &self.bumps[self.sel_bump.unwrap()];
+                            format!("推拉 {:+.1} cent  寬 {:.0} ms（[ ] 調寬度，Delete 刪除）  {:.2} s", b.cents, b.sigma * HOP * 1000.0, b.at * HOP)
+                        }
                         None if self.sel.len() > 1 => format!("選取 {} 個音", self.sel.len()),
                         None => "點音符選取；X 切分、J 合併、R 還原".into(),
                     };
