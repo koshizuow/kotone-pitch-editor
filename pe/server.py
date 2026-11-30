@@ -6,7 +6,8 @@ The project (DIR, default next to the take's name under the tmp folder) keeps pr
 shifts) and f0.npy; the analysis runs once. API:
   GET  /api/project              rate, length, the pitch track (MIDI per 10 ms), the notes, PSOLA coverage
   GET  /api/audio?which=orig|render[&s=&e=]   the take or the render, mono int16 little-endian, samples s..e
-  POST /api/notes {"notes": [{"id", "shift"}]}  new shifts; renders what changed; {"changed": [[s, e]], ...}
+  POST /api/notes {"notes": [{"id", "shift", "mod", "drift"}]}  new values (any of them); renders what changed;
+                                 {"changed": [[s, e]], ...}
   POST /api/save                 writes project.json
   GET  /api/export               the render as a 24-bit WAV at the take's rate"""
 import argparse, io, json, os, sys, threading
@@ -31,7 +32,9 @@ class Project:
             self.f0, self.notes = analysis.analyze(self.A, self.rate)
             np.save(pf, self.f0)
             self.save()
-        self.r = render.Renderer(self.A, self.rate)
+        for n in self.notes:
+            n.setdefault('mod', 1.0); n.setdefault('drift', 1.0)
+        self.r = render.Renderer(self.A, self.rate, analysis.to_midi(self.f0))
         self.r.render(self.notes)
         self.lock = threading.Lock()
 
@@ -40,16 +43,24 @@ class Project:
 
     def info(self):
         midi = analysis.to_midi(self.f0)
+        k = int(analysis.HOP * self.rate); n = len(self.f0)
+        e = np.pad(self.A, (0, max(0, n * k - len(self.A))))[:n * k].reshape(n, k)
+        db = 10 * np.log10((e ** 2).mean(1) + 1e-14)
+        db -= np.percentile(db, 99.5)
         return {'rate': self.rate, 'samples': len(self.A), 'hop': analysis.HOP, 'name': os.path.basename(self.take),
                 'f0': [None if not np.isfinite(v) else round(float(v), 3) for v in midi],
-                'notes': self.notes, 'coverage': self.r.coverage}
+                'notes': self.notes, 'coverage': self.r.coverage,
+                'env': [int(max(-60, round(v))) for v in db],      # level per frame, dB under the take's loud parts
+                'drift_win': render.DRIFT_WIN}
 
     def set_shifts(self, items):
         with self.lock:
             by = {n['id']: n for n in self.notes}
             for it in items:
                 if it['id'] in by:
-                    by[it['id']]['shift'] = round(float(it['shift']), 1)
+                    for key in ('shift', 'mod', 'drift'):
+                        if key in it:
+                            by[it['id']][key] = round(float(it[key]), 3 if key != 'shift' else 1)
             changed = self.r.render(self.notes)
             return {'changed': [[int(a), int(b)] for a, b in changed], 'coverage': self.r.coverage}
 

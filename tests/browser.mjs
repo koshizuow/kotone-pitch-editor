@@ -35,10 +35,22 @@ await key('r', 'KeyR'); await sleep(800);
 out.after_r = await ev(`P.notes.find(n => n.id === ${pos.id}).shift`);
 await key('z', 'KeyZ', 2); await sleep(800);
 out.after_undo = await ev(`P.notes.find(n => n.id === ${pos.id}).shift`);
-await ev(`draw()`);
+// the vibrato tool: 2, double click flattens (0 %), a drag up of two semitones' distance from there gives 50 %
+await key('2', 'Digit2'); await sleep(200);
+await mouse('mousePressed', pos.x, pos.y - pos.ppn, { clickCount: 1 }); await mouse('mouseReleased', pos.x, pos.y - pos.ppn, { clickCount: 1 });
+await mouse('mousePressed', pos.x, pos.y - pos.ppn, { clickCount: 2 }); await mouse('mouseReleased', pos.x, pos.y - pos.ppn, { clickCount: 2 });
+for (let i = 0; i < 80; i++) { await sleep(100); if ((await ev(`document.getElementById('status').textContent`)).startsWith('完成')) break; }
+out.mod_after_dblclick = await ev(`P.notes.find(n => n.id === ${pos.id}).mod`);
+await mouse('mousePressed', pos.x, pos.y - pos.ppn);
+for (let k = 1; k <= 10; k++) await mouse('mouseMoved', pos.x, pos.y - pos.ppn - k * pos.ppn * 2 / 10);
+await mouse('mouseReleased', pos.x, pos.y - pos.ppn * 3);
+for (let i = 0; i < 80; i++) { await sleep(100); if ((await ev(`document.getElementById('status').textContent`)).startsWith('完成')) break; }
+out.mod_after_drag = await ev(`P.notes.find(n => n.id === ${pos.id}).mod`);
+out.tool_info = await ev(`document.getElementById('info').textContent`);
+await ev(`(() => { const n = P.notes.find(n => n.id === ${pos.id}); view.pps = 300; view.t0 = n.a * HOPF - 0.8; view.ppn = 30; view.top = n.pitch + 6; draw(); })()`);
 const png = await cdp('Page.captureScreenshot', { format: 'png' });
 writeFileSync(shot, Buffer.from(png.result.data, 'base64'));
 out.errors = errors;
-const good = out.ready && Math.abs(out.after_drag.lands_on - Math.round(out.after_drag.lands_on)) < 1e-6 && out.after_drag.shift !== 0 && out.after_drag.patch_max_diff > 0.001 && out.after_r === 0 && out.after_undo === out.after_drag.shift && !errors.length;
+const good = out.ready && Math.abs(out.after_drag.lands_on - Math.round(out.after_drag.lands_on)) < 1e-6 && out.after_drag.shift !== 0 && out.after_drag.patch_max_diff > 0.001 && out.after_r === 0 && out.after_undo === out.after_drag.shift && out.mod_after_dblclick === 0 && Math.abs(out.mod_after_drag - 0.5) < 0.03 && !errors.length;
 console.log(JSON.stringify(out, null, 1)); console.log(good ? 'PASS' : 'FAIL');
 br.kill(); process.exit(good ? 0 : 1);

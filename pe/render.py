@@ -1,6 +1,7 @@
 """Notes -> audio, at the take's own sample rate.
 
-Each note's shift (cents) becomes an offset curve over its frames, ramped over RAMP at its ends (between two touching
+Each note's shift (cents), and its modulation and drift scaled (Melodyne's three pitch tools: the note's centre, its
+fast movement round its slow line, the slow line), become an offset curve over its frames, ramped over RAMP at its ends (between two touching
 notes the curve glides from one shift to the other). Every stretch of touching moved notes goes, with CONTEXT of the
 take round it, through Praat's PSOLA (overlap-add: the formants stay) with its pitch points moved by the curve. PSOLA
 re-places every period, so its output is out of phase with the take even where nothing moved: it is used only over the
@@ -17,19 +18,47 @@ CONTEXT = .4              # s of the take around a moved stretch given to PSOLA 
                           # 112 s in a 30 s phrase; over the note +-0.4 s they were all found)
 
 
-def offsets(notes, n):
+DRIFT_WIN = 35            # frames: a note's slow drift is its pitch's centred moving average over 350 ms (about two
+                          # periods of a 5-7 Hz vibrato; 150 ms let half the vibrato into the drift, so a flattened
+                          # note kept 48 % of it); the rest of its movement round that (vibrato, wobble) is its modulation
+
+
+def split(midi, nt):
+    """a note's pitch movement (semitones from its pitch, per frame a..b; 0 where unvoiced) as (drift, modulation):
+    the slow part (moving average over DRIFT_WIN, unvoiced frames left out) and the rest"""
+    a, b = nt['a'], nt['b']
+    seg = midi[a:b] - nt['pitch']
+    v = np.isfinite(seg)
+    d = np.where(v, seg, 0.0)
+    k = np.ones(DRIFT_WIN)
+    num, den = np.convolve(d, k, 'same'), np.convolve(v.astype(float), k, 'same')
+    drift = np.where(v, num / np.maximum(den, 1e-9), 0.0)
+    return drift, np.where(v, d - drift, 0.0)
+
+
+def is_edited(nt):
+    return bool(nt.get('shift')) or nt.get('mod', 1.0) != 1.0 or nt.get('drift', 1.0) != 1.0
+
+
+def offsets(notes, n, midi=None):
+    """cents per frame: each edited note's shift, plus its modulation and drift scaled (mod, drift: 1 as sung,
+    0 flat, 2 twice), all ramped in and out over RAMP at the note's ends"""
     off = np.zeros(n)
     rr = int(RAMP / HOP)
     for nt in notes:
-        a, b, s = nt['a'], min(nt['b'], n), nt['shift']
-        if not s or b <= a:
+        a, b = nt['a'], min(nt['b'], n)
+        if not is_edited(nt) or b <= a:
             continue
         shape = np.ones(b - a)
         k = min(rr, (b - a) // 2)
         if k:
             shape[:k] = np.linspace(0, 1, k + 1)[1:]
             shape[-k:] = np.minimum(shape[-k:], np.linspace(1, 0, k + 1)[:-1])
-        off[a:b] += s * shape
+        c = np.full(b - a, float(nt.get('shift', 0.0)))
+        if midi is not None and (nt.get('mod', 1.0) != 1.0 or nt.get('drift', 1.0) != 1.0):
+            drift, mod = split(midi, dict(nt, b=b))
+            c += 100 * ((nt.get('mod', 1.0) - 1) * mod + (nt.get('drift', 1.0) - 1) * drift)
+        off[a:b] += c * shape
     return off
 
 
@@ -60,8 +89,9 @@ class Renderer:
     offsets changed and returns the sample ranges that changed (the stretches spliced before and now, not whole
     phrases: a client patches only those)"""
 
-    def __init__(self, A, rate):
-        self.A, self.rate = A, rate
+    def __init__(self, A, rate, midi=None):
+        """midi: the take's pitch (MIDI per frame, nan unvoiced), needed for the modulation and drift edits"""
+        self.A, self.rate, self.midi = A, rate, midi
         self.n = int(len(A) / rate / HOP)
         self.B = A.copy()
         self.ph = phrases(A, rate, self.n)
@@ -72,7 +102,7 @@ class Renderer:
         self.spliced = {}
 
     def render(self, notes):
-        off = offsets(notes, self.n)
+        off = offsets(notes, self.n, self.midi)
         changed = []
         for a, b in self.ph:
             if np.array_equal(off[a:b], self.off[a:b]):
@@ -83,7 +113,7 @@ class Renderer:
                 self.B[i0:i1] = self.A[i0:i1]
             new = []
             if np.any(off[a:b]):
-                new = self._phrase(a, b, s0, s1, off, [nt for nt in notes if nt['shift'] and a <= nt['a'] < b])
+                new = self._phrase(a, b, s0, s1, off, [nt for nt in notes if is_edited(nt) and a <= nt['a'] < b])
                 self.spliced[(a, b)] = new
             for r in sorted(old + new):
                 if changed and r[0] <= changed[-1][1]:
