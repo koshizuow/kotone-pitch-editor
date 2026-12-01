@@ -122,6 +122,8 @@ struct App {
     snap: bool,
     /// the key the snap and the arrows keep to, chosen by hand (None: every semitone)
     scale: Option<Scale>,
+    /// middle C named C3 (Yamaha, Cubase) instead of C4; kept in the settings
+    middle_c3: bool,
     listen_take: bool,
     // the view: seconds at the left edge, px per second, MIDI at the top, px per semitone
     t0: f64,
@@ -183,10 +185,36 @@ fn read_wav(path: &str) -> Result<(Vec<f64>, u32), String> {
     Ok((all.chunks(ch).map(|c| c.iter().sum::<f64>() / ch as f64).collect(), spec.sample_rate))
 }
 
+/// this program's folder for the cache (f0 per take) or the settings: XDG on Linux, %LOCALAPPDATA% / %APPDATA% on
+/// Windows
+fn app_dir(cache: bool) -> std::path::PathBuf {
+    let env = |k: &str| std::env::var_os(k).map(std::path::PathBuf::from);
+    let home = || env("HOME").unwrap_or_default();
+    let base = if cfg!(windows) {
+        env(if cache { "LOCALAPPDATA" } else { "APPDATA" }).unwrap_or_default()
+    } else if cache {
+        env("XDG_CACHE_HOME").unwrap_or_else(|| home().join(".cache"))
+    } else {
+        env("XDG_CONFIG_HOME").unwrap_or_else(|| home().join(".config"))
+    };
+    base.join("pitch-editor")
+}
+
+/// a note's name with its octave: middle C (MIDI 60) is C4, or C3 as Yamaha and Cubase write it
+fn note_name(m: i64, c3: bool) -> String {
+    const NAMES: [&str; 12] = ["C", "C♯", "D", "D♯", "E", "F", "F♯", "G", "G♯", "A", "A♯", "B"];
+    format!("{}{}", NAMES[m.rem_euclid(12) as usize], m.div_euclid(12) - if c3 { 2 } else { 1 })
+}
+
+/// the settings kept between runs (not the project's): where they are written, unless PE_SETTINGS says
+fn settings_file() -> std::path::PathBuf {
+    std::env::var_os("PE_SETTINGS").map(std::path::PathBuf::from).unwrap_or_else(|| app_dir(false).join("settings.json"))
+}
+
 /// the take read and analysed (the f0 from the cache when this take was analysed before)
 fn load(path: String, models: String) -> Result<Take, String> {
     let (x, rate) = read_wav(&path)?;
-    let cache = std::env::var("XDG_CACHE_HOME").map(std::path::PathBuf::from).unwrap_or_else(|_| std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".cache")).join("pitch-editor");
+    let cache = app_dir(true);
     let _ = std::fs::create_dir_all(&cache);
     let key = format!("{}-{}-{rate}.f64", std::path::Path::new(&path).file_stem().unwrap_or_default().to_string_lossy().replace(' ', "_"), x.len());
     let file = cache.join(key);
@@ -254,6 +282,7 @@ impl App {
             tool: Tool::Pitch,
             snap: true,
             scale: None,
+            middle_c3: std::fs::read_to_string(settings_file()).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()).and_then(|v| v["middle_c"].as_str().map(|c| c == "C3")).unwrap_or(false),
             listen_take: false,
             t0: 0.0,
             pps: 160.0,
@@ -724,6 +753,16 @@ impl App {
                 self.fit(&(0..self.notes.len()).collect::<Vec<_>>());
                 ui.close();
             }
+            ui.separator();
+            if ui.selectable_label(self.middle_c3, "中央 C 標成 C3").clicked() {
+                self.middle_c3 = !self.middle_c3;
+                let f = settings_file();
+                if let Some(d) = f.parent() {
+                    let _ = std::fs::create_dir_all(d);
+                }
+                let _ = std::fs::write(&f, format!("{{\"middle_c\":\"{}\"}}\n", if self.middle_c3 { "C3" } else { "C4" }));
+                ui.close();
+            }
         });
         let r = resp.rect;
         p.rect_filled(r, 0.0, BG);
@@ -803,16 +842,15 @@ impl App {
         // the keybed's shade at the back
         gradient(&kp, Rect::from_min_max(keys.min, Pos2::new(keys.left() + 6.0, keys.bottom())), Color32::from_black_alpha(90), Color32::TRANSPARENT);
         kp.line_segment([Pos2::new(keys.right() - 0.5, keys.top()), Pos2::new(keys.right() - 0.5, keys.bottom())], Stroke::new(1.0, GRID));
-        // the names with their octave (middle C, MIDI 60, is C4): every white key when the lanes are tall enough, C
+        // the names with their octave (middle C, MIDI 60, is C4, or C3 when chosen): every white key when the lanes are tall enough, C
         // and F when less, only C when small
-        let names = ["C", "C♯", "D", "D♯", "E", "F", "F♯", "G", "G♯", "A", "A♯", "B"];
         for m in m_lo..=m_hi {
             let pc = m.rem_euclid(12);
             let show = if ppn >= 14.0 { !black(m) } else if ppn >= 7.0 { pc == 0 || pc == 5 } else { pc == 0 };
             if show {
                 let col = if pc == 0 { Color32::from_rgb(0x15, 0x17, 0x1c) } else { Color32::from_rgb(0x4a, 0x50, 0x5c) };
                 let size = if pc == 0 { 10.5 } else { 9.5 };
-                kp.text(Pos2::new(keys.right() - 4.0, y_of(m as f64)), egui::Align2::RIGHT_CENTER, format!("{}{}", names[pc as usize], m.div_euclid(12) - 1), egui::FontId::monospace(size), col);
+                kp.text(Pos2::new(keys.right() - 4.0, y_of(m as f64)), egui::Align2::RIGHT_CENTER, note_name(m, self.middle_c3), egui::FontId::monospace(size), col);
             }
         }
         // ruler
@@ -1210,9 +1248,10 @@ impl eframe::App for App {
         egui::Panel::bottom("cells").exact_size(58.0).show(root, |ui| {
             ui.horizontal_centered(|ui| {
                 let one = (self.sel.len() == 1).then(|| self.notes[*self.sel.iter().next().unwrap()].clone());
+                let c3 = self.middle_c3;
                 let name = |m: f64| {
                     let near = m.round() as i64;
-                    format!("{}{} {:+.0} cent", ["C", "C♯", "D", "D♯", "E", "F", "F♯", "G", "G♯", "A", "A♯", "B"][near.rem_euclid(12) as usize], near / 12 - 1, (m - near as f64) * 100.0)
+                    format!("{} {:+.0} cent", note_name(near, c3), (m - near as f64) * 100.0)
                 };
                 let cells: [(&str, String, Color32); 5] = match &one {
                     Some(n) => [
@@ -1367,11 +1406,18 @@ mod tests {
     }
 
     #[test]
+    fn note_names() {
+        assert_eq!([note_name(60, false), note_name(59, false), note_name(69, false), note_name(61, false)], ["C4", "B3", "A4", "C♯4"]);
+        assert_eq!([note_name(60, true), note_name(59, true), note_name(0, true)], ["C3", "B2", "C-2"]);
+    }
+
+    #[test]
     fn the_editor_by_mouse_and_keys() {
         let dir = std::env::temp_dir().join(format!("pitch-editor-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = take(&dir);
+        std::env::set_var("PE_SETTINGS", dir.join("settings.json"));
         let mut h = open(&path);
         {
             let a = h.state();
@@ -1499,6 +1545,15 @@ mod tests {
             h.run_steps(3);
             assert!(h.state().tool == Tool::Drift, "the menu's tool");
             assert_eq!(h.get_all_by_label("3 漂移").count(), 1, "and the menu closed");
+            // middle C as C3: chosen in the menu, kept in the settings
+            h.event(egui::Event::PointerButton { pos: c, button: egui::PointerButton::Secondary, pressed: true, modifiers: Modifiers::NONE });
+            h.step();
+            h.event(egui::Event::PointerButton { pos: c, button: egui::PointerButton::Secondary, pressed: false, modifiers: Modifiers::NONE });
+            h.run_steps(3);
+            h.get_by_label("中央 C 標成 C3").click();
+            h.run_steps(3);
+            assert!(h.state().middle_c3);
+            assert_eq!(std::fs::read_to_string(dir.join("settings.json")).unwrap().trim(), r#"{"middle_c":"C3"}"#);
             h.key_press(Key::Num1);
             h.step();
         }
@@ -1595,6 +1650,7 @@ mod tests {
         let h2 = open(&path);
         assert_eq!((&h2.state().notes, &h2.state().bumps), (&notes, &bumps), "the saved project");
         assert_eq!(h2.state().scale, Some(Scale { root: 0, minor: false }), "and its key");
+        assert!(h2.state().middle_c3, "the settings read again");
         assert!(h2.state().rendered != h2.state().take.as_ref().unwrap().x, "and rendered");
         let _ = std::fs::remove_dir_all(&dir);
     }
