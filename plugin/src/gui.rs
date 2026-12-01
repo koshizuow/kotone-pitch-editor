@@ -82,6 +82,9 @@ struct NotSent(App);
 unsafe impl Send for NotSent {}
 
 struct Editor {
+    /// frames drawn (PE_SHOT=PREFIX: PREFIX-<instance>.raw, the window's pixels read back from OpenGL after the 90th, for tests; a host's
+    /// screenshot does not see an OpenGL child window)
+    frames: u64,
     inner: Arc<Inner>,
     app: Option<NotSent>,
     gen: u64,
@@ -114,8 +117,47 @@ impl egui_baseview::App for Editor {
         Ok(())
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut egui_baseview::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut egui_baseview::Frame) {
         let ctx = ui.ctx().clone();
+        self.frames += 1;
+        if self.frames == 90 {
+            if let Some(base) = std::env::var_os("PE_SHOT") {
+                // one file per instance: PE_SHOT-<instance>.raw
+                let path = format!("{}-{:x}.raw", base.to_string_lossy(), Arc::as_ptr(&self.inner) as usize);
+                // the last frame, still in the front buffer
+                use egui_glow::glow::HasContext;
+                let gl = frame.gl();
+                let (r, ppp) = (ctx.content_rect(), ctx.pixels_per_point());
+                // (the renderer leaves its context not current between frames)
+                let glc = frame.baseview_window().gl_context();
+                unsafe {
+                    if let Some(c) = &glc {
+                        let _ = c.make_current();
+                    }
+                    let (w, h) = (((r.width() * ppp).round() as i32).max(1), ((r.height() * ppp).round() as i32).max(1));
+                    let mut px = vec![0u8; (w * h * 4) as usize];
+                    // the back buffer (where a swap that copies leaves the last frame), else the front one
+                    for which in [egui_glow::glow::BACK, egui_glow::glow::FRONT] {
+                        gl.read_buffer(which);
+                        gl.read_pixels(0, 0, w, h, egui_glow::glow::RGBA, egui_glow::glow::UNSIGNED_BYTE, egui_glow::glow::PixelPackData::Slice(Some(&mut px)));
+                        if px.chunks(4).any(|p| p[0] > 8 || p[1] > 8 || p[2] > 8) {
+                            log(&format!("read from {}", if which == egui_glow::glow::BACK { "back" } else { "front" }));
+                            break;
+                        }
+                    }
+                    gl.read_buffer(egui_glow::glow::BACK);
+                    let mut out = format!("PE1 {w} {h}\n").into_bytes();
+                    for row in (0..h as usize).rev() {
+                        out.extend_from_slice(&px[row * w as usize * 4..(row + 1) * w as usize * 4]);
+                    }
+                    let _ = std::fs::write(path, out);
+                    log(&format!("shot {w}x{h}"));
+                    if let Some(c) = &glc {
+                        let _ = c.make_not_current();
+                    }
+                }
+            }
+        }
         if self.gen == u64::MAX {
             log(&format!("first frame {:?}", ctx.content_rect()));
         }
@@ -147,7 +189,7 @@ impl egui_baseview::App for Editor {
             }
         }
         // the host's playhead moves without input: keep drawing while it plays
-        if self.inner.shared.playing.load(Ordering::Relaxed) || armed {
+        if self.inner.shared.playing.load(Ordering::Relaxed) || armed || (self.frames < 100 && std::env::var_os("PE_SHOT").is_some()) {
             ctx.request_repaint();
         }
     }
@@ -267,7 +309,7 @@ unsafe extern "C" fn set_parent(p: *const clap_plugin, window: *const clap_windo
     let parent = Parent(raw);
     let settings = egui_baseview::EguiWindowSettings::new().with_title("Pitch Editor").with_size(PhysicalSize::new(g.size.0, g.size.1)).with_resizable(true).with_parent(&parent);
     let host = baseview::host::Host::new().with_main_thread(Caller(inner.host));
-    let editor = Editor { inner, app: None, gen: u64::MAX, ctx: None };
+    let editor = Editor { frames: 0, inner, app: None, gen: u64::MAX, ctx: None };
     let r = egui_baseview::EguiWindow::create_with_host(settings, editor, Some(host));
     log(&format!("set_parent {raw:?} size {:?}: {:?}", g.size, r.as_ref().map(|w| w.size())));
     match r {

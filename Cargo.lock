@@ -2806,6 +2806,7 @@ dependencies = [
  "clap-wrapper",
  "egui",
  "egui-baseview",
+ "egui_glow",
  "hound",
  "libloading",
  "pitch-core",
