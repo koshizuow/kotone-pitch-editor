@@ -13,6 +13,9 @@ struct Shared {
     /// the place in `buf` (samples, fractional: the device may run at another rate)
     pos: f64,
     playing: bool,
+    /// a cue (auditioning a pitch) at the device's rate, mixed over whatever plays, and how far it has gone
+    cue: Arc<Vec<f32>>,
+    cue_at: usize,
 }
 
 pub struct Player {
@@ -29,7 +32,7 @@ impl Player {
         let device = host.default_output_device().ok_or("沒有音訊輸出裝置")?;
         let name = device.description().map(|d| d.name().to_string()).unwrap_or_else(|_| "default".into());
         let config = device.default_output_config().map_err(|e| e.to_string())?;
-        let shared = Arc::new(Mutex::new(Shared { buf: Arc::new(Vec::new()), rate: 48000.0, pos: 0.0, playing: false }));
+        let shared = Arc::new(Mutex::new(Shared { buf: Arc::new(Vec::new()), rate: 48000.0, pos: 0.0, playing: false, cue: Arc::new(Vec::new()), cue_at: 0 }));
         let device_rate = config.sample_rate();
         let stream = match config.sample_format() {
             SampleFormat::F32 => build::<f32>(&device, config.into(), shared.clone()),
@@ -56,6 +59,13 @@ impl Player {
 
     pub fn stop(&self) {
         self.shared.lock().unwrap().playing = false;
+    }
+
+    /// a short tone at this pitch (MIDI), over the playback if any; a new one cuts the last
+    pub fn cue(&self, midi: f64) {
+        let t = tone(midi, self.device_rate as f64);
+        let mut s = self.shared.lock().unwrap();
+        (s.cue, s.cue_at) = (Arc::new(t), 0);
     }
 
     /// (playing, seconds)
@@ -88,22 +98,45 @@ fn build<T: SizedSample + FromSample<f32>>(device: &cpal::Device, config: cpal::
         .map_err(|e| e.to_string())
 }
 
-/// the next `frames` output samples at `out_rate`, read from the buffer at its own rate (linear between samples)
+/// the next `frames` output samples at `out_rate`, read from the buffer at its own rate (linear between samples),
+/// with the cue over it
 fn next_block(s: &mut Shared, out_rate: f64, frames: usize) -> Vec<f32> {
     let step = s.rate / out_rate;
     (0..frames)
         .map(|_| {
-            if !s.playing {
-                return 0.0;
+            let mut v = 0.0;
+            if s.playing {
+                let i = s.pos.floor() as usize;
+                if i + 1 >= s.buf.len() {
+                    s.playing = false;
+                } else {
+                    let f = (s.pos - i as f64) as f32;
+                    s.pos += step;
+                    v = s.buf[i] + (s.buf[i + 1] - s.buf[i]) * f;
+                }
             }
-            let i = s.pos.floor() as usize;
-            if i + 1 >= s.buf.len() {
-                s.playing = false;
-                return 0.0;
+            if let Some(c) = s.cue.get(s.cue_at) {
+                v += c;
+                s.cue_at += 1;
             }
-            let f = (s.pos - i as f64) as f32;
-            s.pos += step;
-            s.buf[i] + (s.buf[i + 1] - s.buf[i]) * f
+            v
+        })
+        .collect()
+}
+
+/// the cue: 0.35 s of a soft tone (a few harmonics, falling off), a 5 ms rise, an exponential fall, the last 20 ms
+/// faded to nothing; peak about -14 dBFS
+pub fn tone(midi: f64, rate: f64) -> Vec<f32> {
+    let hz = 440.0 * 2f64.powf((midi - 69.0) / 12.0);
+    let n = (0.35 * rate) as usize;
+    let (rise, fall) = (0.005 * rate, 0.02 * rate);
+    (0..n)
+        .map(|i| {
+            let t = i as f64 / rate;
+            let ph = 2.0 * std::f64::consts::PI * hz * t;
+            let v = ph.sin() + 0.35 * (2.0 * ph).sin() + 0.12 * (3.0 * ph).sin();
+            let env = (i as f64 / rise).min(1.0) * (-t * 6.0).exp() * ((n - i) as f64 / fall).min(1.0);
+            (0.2 * v / 1.47 * env) as f32
         })
         .collect()
 }
@@ -119,7 +152,7 @@ mod tests {
     #[test]
     fn the_buffer_read_at_the_devices_rate() {
         let buf: Vec<f32> = (0..48000).map(|i| i as f32).collect();
-        let mut s = Shared { buf: Arc::new(buf), rate: 48000.0, pos: 4800.0, playing: true };
+        let mut s = Shared { buf: Arc::new(buf), rate: 48000.0, pos: 4800.0, playing: true, cue: Arc::new(Vec::new()), cue_at: 0 };
         // the same rate: the samples as they are, the place in step
         assert_eq!(next_block(&mut s, 48000.0, 4), vec![4800.0, 4801.0, 4802.0, 4803.0]);
         assert_eq!(s.pos / s.rate, 4804.0 / 48000.0);
@@ -135,6 +168,27 @@ mod tests {
         s.pos = 47999.5;
         let v = next_block(&mut s, 48000.0, 3);
         assert!(!s.playing && v == vec![0.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn the_cue_over_the_playback() {
+        let t = tone(69.0, 48000.0);
+        assert_eq!(t.len(), 16800);
+        // A4: the zero crossings going up 1/440 s apart
+        let ups: Vec<usize> = (1..t.len()).filter(|&i| t[i - 1] < 0.0 && t[i] >= 0.0).collect();
+        let period = (ups[ups.len() - 1] - ups[0]) as f64 / (ups.len() - 1) as f64;
+        assert!((period - 48000.0 / 440.0).abs() < 0.05, "{period}");
+        let peak = t.iter().fold(0f32, |m, v| m.max(v.abs()));
+        assert!(peak > 0.1 && peak < 0.25 && t[0] == 0.0 && t[t.len() - 1].abs() < 1e-3, "{peak}");
+        // stopped: the cue alone; playing: added to the buffer; after it, the buffer alone
+        let mut s = Shared { buf: Arc::new(vec![0.5; 48000]), rate: 48000.0, pos: 0.0, playing: false, cue: Arc::new(t.clone()), cue_at: 0 };
+        let v = next_block(&mut s, 48000.0, 100);
+        assert_eq!(v[..], t[..100]);
+        s.playing = true;
+        let v = next_block(&mut s, 48000.0, 100);
+        assert!((0..100).all(|i| (v[i] - 0.5 - t[100 + i]).abs() < 1e-6));
+        s.cue_at = t.len();
+        assert_eq!(next_block(&mut s, 48000.0, 2), vec![0.5, 0.5]);
     }
 
     /// the real output device, playing a buffer of silence (nothing to hear): the place moves with the clock.

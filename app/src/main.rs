@@ -30,6 +30,8 @@ const SEL: Color32 = Color32::from_rgb(0xff, 0xf2, 0x75);
 const RULER: f32 = 22.0;
 const KEYS: f32 = 46.0;
 
+const TOOLS: [(Tool, &str); 6] = [(Tool::Pitch, "1 音高"), (Tool::Vibrato, "2 顫音"), (Tool::Drift, "3 漂移"), (Tool::Gain, "4 音量"), (Tool::Scissors, "5 切分"), (Tool::Push, "6 推拉")];
+
 #[derive(Clone, Copy, PartialEq)]
 enum Tool {
     Pitch,
@@ -60,6 +62,8 @@ struct Drag {
     before: Vec<Note>,
     start: Vec<(usize, f64)>,
     grabbed: usize,
+    /// the semitone last auditioned for the grabbed note (a new one sounds as the drag reaches it)
+    cued: i64,
 }
 
 /// a render the renderer finished: for edit `gen`, the changed samples (start, values)
@@ -140,6 +144,8 @@ struct App {
     play: Option<Play>,
     /// the audio output, opened at the first play (none in the tests)
     player: Option<audio::Player>,
+    /// the last pitch auditioned (MIDI)
+    cued: Option<f64>,
     /// the take and the render as the player reads them
     take32: std::sync::Arc<Vec<f32>>,
     rend32: std::sync::Arc<Vec<f32>>,
@@ -261,6 +267,7 @@ impl App {
             playhead: 0.0,
             play: None,
             player: None,
+            cued: None,
             take32: Default::default(),
             rend32: Default::default(),
             drag: None,
@@ -402,10 +409,8 @@ impl App {
         self.play = None;
     }
 
-    /// play from `from` seconds (the take or the render, as B says)
-    fn start(&mut self, from: f64) {
-        let Some(t) = &self.take else { return };
-        let rate = t.rate;
+    /// the output device, opened the first time it is needed
+    fn open_player(&mut self) -> bool {
         if self.player.is_none() {
             match audio::Player::new() {
                 Ok(p) => {
@@ -414,9 +419,27 @@ impl App {
                 }
                 Err(e) => {
                     self.status = format!("無法播放：{e}");
-                    return;
+                    return false;
                 }
             }
+        }
+        true
+    }
+
+    /// a short tone at this pitch (MIDI), over the playback if any (the tests only note it)
+    fn cue(&mut self, m: f64) {
+        self.cued = Some(m);
+        if !cfg!(test) && self.open_player() {
+            self.player.as_ref().unwrap().cue(m);
+        }
+    }
+
+    /// play from `from` seconds (the take or the render, as B says)
+    fn start(&mut self, from: f64) {
+        let Some(t) = &self.take else { return };
+        let rate = t.rate;
+        if !self.open_player() {
+            return;
         }
         let buf = if self.listen_take { self.take32.clone() } else { self.rend32.clone() };
         self.player.as_ref().unwrap().play(buf, rate, from);
@@ -502,7 +525,7 @@ impl App {
     fn keys(&mut self, ctx: &egui::Context) {
         let (mut pressed, mods) = (Vec::new(), ctx.input(|i| i.modifiers));
         ctx.input(|i| {
-            for k in [Key::Space, Key::Enter, Key::B, Key::R, Key::S, Key::E, Key::X, Key::J, Key::Z, Key::Y, Key::A, Key::Escape, Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6, Key::Delete, Key::Backspace, Key::OpenBracket, Key::CloseBracket, Key::ArrowUp, Key::ArrowDown, Key::ArrowLeft, Key::ArrowRight] {
+            for k in [Key::Space, Key::Enter, Key::B, Key::R, Key::S, Key::E, Key::X, Key::J, Key::Z, Key::Y, Key::A, Key::Escape, Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6, Key::Num0, Key::Delete, Key::Backspace, Key::OpenBracket, Key::CloseBracket, Key::ArrowUp, Key::ArrowDown, Key::ArrowLeft, Key::ArrowRight, Key::Home, Key::End] {
                 if i.key_pressed(k) {
                     pressed.push(k);
                 }
@@ -554,6 +577,11 @@ impl App {
                         self.commit_bumps(before);
                     }
                 }
+                Key::Num0 if mods.command => {
+                    let all = mods.shift || self.sel.is_empty();
+                    let chosen: Vec<usize> = if all { (0..self.notes.len()).collect() } else { self.sel.iter().copied().collect() };
+                    self.fit(&chosen);
+                }
                 Key::Escape => self.sel.clear(),
                 Key::A if mods.command => self.sel = (0..self.notes.len()).collect(),
                 Key::Z if mods.command && mods.shift => self.redo_step(),
@@ -584,8 +612,10 @@ impl App {
                     let dir = if k == Key::ArrowUp { 1.0 } else { -1.0 };
                     for i in self.sel.clone() {
                         let n = &mut self.notes[i];
-                        if mods.alt {
-                            n.shift = ((n.shift + 5.0 * dir) * 10.0).round() / 10.0;
+                        // Ctrl+Shift: 1 cent (as OpenTune); Alt: 5 cents; else to the next semitone
+                        let fine = if mods.command && mods.shift { Some(1.0) } else if mods.alt { Some(5.0) } else { None };
+                        if let Some(step) = fine {
+                            n.shift = ((n.shift + step * dir) * 10.0).round() / 10.0;
                         } else {
                             let m = n.pitch + n.shift / 100.0;
                             let target = if dir > 0.0 { (m + 1e-6).floor() + 1.0 } else { (m - 1e-6).ceil() - 1.0 };
@@ -605,12 +635,53 @@ impl App {
                         self.sel.clear();
                     }
                     self.sel.insert(i);
-                    let n = &self.notes[i];
-                    self.t0 = self.t0.min(n.a as f64 * HOP - 0.5).max(0.0);
+                    self.show(i);
+                }
+                Key::Home | Key::End if !self.notes.is_empty() => {
+                    // the first / last note (Shift: added to the selection)
+                    let i = if k == Key::Home { 0 } else { self.notes.len() - 1 };
+                    if !mods.shift {
+                        self.sel.clear();
+                    }
+                    self.sel.insert(i);
+                    self.show(i);
                 }
                 _ => {}
             }
         }
+    }
+
+    /// the view moved (no zoom) so that this note is in sight: left of it, half a second before; right of it, ending
+    /// half a second before the edge
+    fn show(&mut self, i: usize) {
+        let n = &self.notes[i];
+        let (a, b) = (n.a as f64 * HOP, n.b as f64 * HOP);
+        let w = (self.area.width() as f64 / self.pps).max(1.0);
+        if a < self.t0 {
+            self.t0 = (a - 0.5).max(0.0);
+        } else if b > self.t0 + w {
+            self.t0 = (b + 0.5 - w).min(a - 0.5).max(0.0);
+        }
+    }
+
+    /// the view on these notes: their time across the roll with a margin each side, their pitch (as moved, and the
+    /// take's) with two semitones above and below (Ctrl+0 the selection, Ctrl+Shift+0 all)
+    fn fit(&mut self, chosen: &[usize]) {
+        let ns: Vec<&Note> = chosen.iter().filter_map(|&i| self.notes.get(i)).collect();
+        if ns.is_empty() || self.area.width() <= 0.0 || self.area.height() <= 0.0 {
+            return;
+        }
+        let (a, b) = (ns.iter().map(|n| n.a).min().unwrap() as f64 * HOP, ns.iter().map(|n| n.b).max().unwrap() as f64 * HOP);
+        let (lo, hi) = ns.iter().fold((f64::MAX, f64::MIN), |(l, h), n| {
+            let m = n.pitch + n.shift / 100.0;
+            (l.min(m).min(n.pitch), h.max(m).max(n.pitch))
+        });
+        let (w, h) = (self.area.width() as f64, self.area.height() as f64);
+        let span = (b - a).max(0.05);
+        self.pps = (w / (span * 1.1)).clamp(5.0, 2000.0);
+        self.t0 = ((a + b) / 2.0 - w / self.pps / 2.0).max(0.0);
+        self.ppn = (h / (hi - lo + 4.0)).clamp(4.0, 60.0);
+        self.top = (hi + lo) / 2.0 + h / self.ppn / 2.0;
     }
 
     fn redo_step(&mut self) {
@@ -624,6 +695,25 @@ impl App {
 
     fn roll(&mut self, ui: &mut egui::Ui) {
         let (resp, p) = ui.allocate_painter(ui.available_size(), Sense::click_and_drag());
+        // the right button: the tools, and the view
+        resp.context_menu(|ui| {
+            for (tool, label) in TOOLS {
+                if ui.selectable_label(self.tool == tool, label).clicked() {
+                    self.tool = tool;
+                    ui.close();
+                }
+            }
+            ui.separator();
+            if ui.button("縮放到選取　Ctrl+0").clicked() {
+                let chosen: Vec<usize> = if self.sel.is_empty() { (0..self.notes.len()).collect() } else { self.sel.iter().copied().collect() };
+                self.fit(&chosen);
+                ui.close();
+            }
+            if ui.button("縮放到全部　Ctrl+Shift+0").clicked() {
+                self.fit(&(0..self.notes.len()).collect::<Vec<_>>());
+                ui.close();
+            }
+        });
         let r = resp.rect;
         p.rect_filled(r, 0.0, BG);
         let Some(t) = &self.take else {
@@ -814,7 +904,15 @@ impl App {
         // lost that distance)
         let pos_down = if resp.drag_started() { ui.input(|i| i.pointer.press_origin()).or(pos) } else { pos };
         if let (true, Some(c)) = (resp.clicked() || resp.drag_started(), pos_down) {
-            if c.y < area.top() {
+            if c.x < area.left() && c.y >= area.top() {
+                // a piano key: it sounds (on the right of a black key's lane the white key is there, as drawn)
+                let y = m_of(c.y);
+                let mut m = y.round();
+                if c.x > r.left() + KEYS * 0.62 && [1, 3, 6, 8, 10].contains(&(m as i64).rem_euclid(12)) {
+                    m += if y > m { 1.0 } else { -1.0 };
+                }
+                self.cue(m);
+            } else if c.y < area.top() {
                 let playing = self.play.is_some();
                 self.stop();
                 self.playhead = t_of(c.x).max(0.0);
@@ -862,7 +960,9 @@ impl App {
                         }
                         if resp.drag_started() {
                             let start = self.sel.iter().map(|&k| (k, App::value(&self.notes[k], self.tool))).collect();
-                            self.drag = Some(Drag { y0: c.y, before: self.notes.clone(), start, grabbed: i });
+                            let g = &self.notes[i];
+                            let cued = (g.pitch + g.shift / 100.0).round() as i64;
+                            self.drag = Some(Drag { y0: c.y, before: self.notes.clone(), start, grabbed: i, cued });
                         }
                     }
                     None => {
@@ -893,6 +993,7 @@ impl App {
             self.t0 = (self.t0 - d.x as f64 / self.pps).max(0.0);
             self.top += d.y as f64 / self.ppn;
         }
+        let mut reached = None;
         if let (Some(d), Some(c)) = (&self.drag, pos) {
             let dm = (d.y0 - c.y) as f64 / self.ppn; // semitones dragged
             for &(k, v0) in &d.start {
@@ -913,6 +1014,18 @@ impl App {
                 };
                 App::set(&mut self.notes[k], self.tool, v);
             }
+            // the pitch tool: the grabbed note sounds at each semitone it reaches
+            if self.tool == Tool::Pitch {
+                let g = &self.notes[d.grabbed];
+                let m = g.pitch + g.shift / 100.0;
+                if m.round() as i64 != d.cued {
+                    reached = Some(m);
+                }
+            }
+        }
+        if let Some(m) = reached {
+            self.drag.as_mut().unwrap().cued = m.round() as i64;
+            self.cue(m);
         }
         if let (Some((_, c0, cents0, at0, made)), Some(c), Some(i)) = (&self.bump_drag, pos, self.sel_bump) {
             let frames = n_frames as f64;
@@ -1022,7 +1135,7 @@ impl eframe::App for App {
                     None => self.name.clone(),
                 }).color(MUTED).monospace());
                 ui.add_space(16.0);
-                for (tool, label) in [(Tool::Pitch, "1 音高"), (Tool::Vibrato, "2 顫音"), (Tool::Drift, "3 漂移"), (Tool::Gain, "4 音量"), (Tool::Scissors, "5 切分"), (Tool::Push, "6 推拉")] {
+                for (tool, label) in TOOLS {
                     ui.selectable_value(&mut self.tool, tool, label);
                 }
                 ui.add_space(16.0);
@@ -1131,6 +1244,7 @@ fn main() -> eframe::Result {
 mod tests {
     use super::*;
     use egui::Modifiers;
+    use egui_kittest::kittest::Queryable;
     use egui_kittest::Harness;
 
     /// a made take in a temporary folder (4 s at 48 kHz: A3 from 0.5 s to 1.5 s, C4 to 2.5 s, five harmonics) with its
@@ -1207,6 +1321,10 @@ mod tests {
 
     /// the mouse and the keys on a made take: the pitch drag with its snap, R, undo and redo, cutting and joining,
     /// the vibrato tool's double click, the gain drag, the push tool, the box, saving, opening again, exporting
+    fn i_sel(h: &Harness<'_, App>) -> usize {
+        *h.state().sel.iter().next().unwrap()
+    }
+
     #[test]
     fn the_editor_by_mouse_and_keys() {
         let dir = std::env::temp_dir().join(format!("pitch-editor-test-{}", std::process::id()));
@@ -1231,6 +1349,7 @@ mod tests {
         let a = h.state();
         assert!((a.notes[0].pitch + a.notes[0].shift / 100.0 - 58.0).abs() < 1e-3, "snapped: shift {}", a.notes[0].shift);
         assert!(a.sel.contains(&0) && a.dirty);
+        assert_eq!(a.cued, Some(58.0), "the semitone reached sounded");
         let (x, y) = (&a.take.as_ref().unwrap().x, &a.rendered);
         let differs = |s0: usize, s1: usize| (s0..s1).any(|i| (x[i] - y[i]).abs() > 1e-4);
         assert!(differs(30000, 60000), "the note's audio changed");
@@ -1307,6 +1426,83 @@ mod tests {
         let (p0, p1) = (at(&h, 0), at(&h, 1));
         drag(&mut h, Pos2::new(p0.x - 80.0, p1.y.min(p0.y) - 60.0).max(area.min + Vec2::splat(4.0)), Pos2::new(p1.x + 80.0, p0.y.max(p1.y) + 60.0));
         assert_eq!(h.state().sel.len(), 2, "box");
+        // a piano key sounds: a white key, a black key at its left, the white key beside it on the right
+        {
+            let (a, top, ppn) = (h.state().area, h.state().top, h.state().ppn);
+            let y = |m: f64| a.top() + ((top - m) * ppn) as f32;
+            for (x, m, want) in [(a.left() - 10.0, 60.0, 60.0), (a.left() - 40.0, 61.0, 61.0), (a.left() - 10.0, 61.2, 62.0), (a.left() - 10.0, 60.8, 60.0)] {
+                click(&mut h, Pos2::new(x, y(m)));
+                h.run_steps(2);
+                assert_eq!(h.state().cued, Some(want), "key at {m}");
+            }
+        }
+        // Home, End: the first and the last note
+        h.key_press(Key::End);
+        h.step();
+        assert_eq!(h.state().sel.iter().copied().collect::<Vec<_>>(), vec![h.state().notes.len() - 1]);
+        h.key_press(Key::Home);
+        h.step();
+        assert_eq!(h.state().sel.iter().copied().collect::<Vec<_>>(), vec![0]);
+        // the right button: a menu with the tools
+        {
+            let c = h.state().area.center();
+            h.hover_at(c);
+            h.step();
+            h.event(egui::Event::PointerButton { pos: c, button: egui::PointerButton::Secondary, pressed: true, modifiers: Modifiers::NONE });
+            h.step();
+            h.event(egui::Event::PointerButton { pos: c, button: egui::PointerButton::Secondary, pressed: false, modifiers: Modifiers::NONE });
+            h.run_steps(3);
+            let items: Vec<_> = h.get_all_by_label("3 漂移").collect();
+            assert_eq!(items.len(), 2, "the toolbar and the menu");
+            items[1].click();
+            h.run_steps(3);
+            assert!(h.state().tool == Tool::Drift, "the menu's tool");
+            assert_eq!(h.get_all_by_label("3 漂移").count(), 1, "and the menu closed");
+            h.key_press(Key::Num1);
+            h.step();
+        }
+        // Ctrl+0 with one note selected: it fills the roll's width (with the margin) and sits in the middle
+        h.key_press(Key::Escape);
+        h.key_press(Key::ArrowRight);
+        h.step();
+        h.key_press_modifiers(Modifiers::COMMAND, Key::Num0);
+        h.run_steps(2);
+        {
+            let a = h.state();
+            let i = *a.sel.iter().next().unwrap();
+            let n = &a.notes[i];
+            let (x0, x1) = (a.area.left() as f64 + (n.a as f64 * HOP - a.t0) * a.pps, a.area.left() as f64 + (n.b as f64 * HOP - a.t0) * a.pps);
+            let w = a.area.width() as f64;
+            assert!(((x1 - x0) / w - 1.0 / 1.1).abs() < 0.01 && ((x0 + x1) / 2.0 - a.area.center().x as f64).abs() < 1.0, "the note fills the roll: {x0}..{x1} of {w}");
+            let y = a.area.top() as f64 + (a.top - (n.pitch + n.shift / 100.0)) * a.ppn;
+            assert!((y - a.area.center().y as f64).abs() < a.ppn * 2.1, "and its pitch is in sight");
+        }
+        // Ctrl+Shift+0: both notes in sight, whatever is selected
+        h.key_press_modifiers(Modifiers::COMMAND | Modifiers::SHIFT, Key::Num0);
+        h.run_steps(2);
+        {
+            let a = h.state();
+            let (l, r) = (a.area.left() as f64, a.area.right() as f64);
+            let x = |f: usize| l + (f as f64 * HOP - a.t0) * a.pps;
+            assert!(x(a.notes[0].a) >= l && x(a.notes[1].b) <= r && x(a.notes[1].b) - x(a.notes[0].a) > 0.85 * (r - l), "all in sight");
+            for n in &a.notes {
+                let y = a.area.top() as f64 + (a.top - (n.pitch + n.shift / 100.0)) * a.ppn;
+                assert!(y > a.area.top() as f64 && y < a.area.bottom() as f64);
+            }
+        }
+        // the keys move the selection: Ctrl+Shift 1 cent, Alt 5 cents, alone a semitone
+        let s0 = h.state().notes[i_sel(&h)].shift;
+        h.key_press_modifiers(Modifiers::COMMAND | Modifiers::SHIFT, Key::ArrowUp);
+        h.run_steps(2);
+        assert!((h.state().notes[i_sel(&h)].shift - s0 - 1.0).abs() < 1e-9, "1 cent");
+        h.key_press_modifiers(Modifiers::ALT, Key::ArrowDown);
+        h.run_steps(2);
+        assert!((h.state().notes[i_sel(&h)].shift - s0 + 4.0).abs() < 1e-9, "5 cents down");
+        h.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+        h.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+        h.run_steps(2);
+        h.key_press_modifiers(Modifiers::COMMAND, Key::A);
+        h.step();
         // save, open again: the edits are back
         h.key_press_modifiers(Modifiers::COMMAND, Key::S);
         h.run_steps(2);
