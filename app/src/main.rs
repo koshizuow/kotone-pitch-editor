@@ -17,6 +17,8 @@ use std::sync::mpsc;
 const BG: Color32 = Color32::from_rgb(0x0c, 0x0d, 0x10);
 const PANEL: Color32 = Color32::from_rgb(0x15, 0x17, 0x1c);
 const BLACK_KEY: Color32 = Color32::from_rgb(0x10, 0x12, 0x16);
+const IN_KEY: Color32 = Color32::from_rgb(0x19, 0x1c, 0x23);
+const IN_KEY_TONIC: Color32 = Color32::from_rgb(0x16, 0x24, 0x22);
 const GRID: Color32 = Color32::from_rgb(0x22, 0x25, 0x2d);
 const TEXT: Color32 = Color32::from_rgb(0xe6, 0xe8, 0xee);
 const MUTED: Color32 = Color32::from_rgb(0x7d, 0x84, 0x94);
@@ -118,6 +120,8 @@ struct App {
     sel: BTreeSet<usize>,
     tool: Tool,
     snap: bool,
+    /// the key the snap and the arrows keep to, chosen by hand (None: every semitone)
+    scale: Option<Scale>,
     listen_take: bool,
     // the view: seconds at the left edge, px per second, MIDI at the top, px per semitone
     t0: f64,
@@ -249,6 +253,7 @@ impl App {
             sel: BTreeSet::new(),
             tool: Tool::Pitch,
             snap: true,
+            scale: None,
             listen_take: false,
             t0: 0.0,
             pps: 160.0,
@@ -346,7 +351,8 @@ impl App {
     fn save(&mut self) {
         let notes: Vec<String> = self.notes.iter().map(|n| format!("{{\"a\":{},\"b\":{},\"pitch\":{},\"shift\":{},\"mod\":{},\"drift\":{},\"gain\":{}}}", n.a, n.b, n.pitch, n.shift, n.modulation, n.drift, n.gain)).collect();
         let bumps: Vec<String> = self.bumps.iter().map(|b| format!("{{\"at\":{},\"sigma\":{},\"cents\":{}}}", b.at, b.sigma, b.cents)).collect();
-        let text = format!("{{\"version\":1,\"notes\":[\n{}\n],\"bumps\":[{}]}}\n", notes.join(",\n"), bumps.join(","));
+        let scale = self.scale.map_or("null".to_string(), |k| format!("\"{}\"", k.name()));
+        let text = format!("{{\"version\":1,\"scale\":{scale},\"notes\":[\n{}\n],\"bumps\":[{}]}}\n", notes.join(",\n"), bumps.join(","));
         match std::fs::write(self.project_file(), text) {
             Ok(()) => {
                 self.dirty = false;
@@ -370,6 +376,7 @@ impl App {
         match notes {
             Some(n) if !n.is_empty() && n.iter().all(|x| x.a < x.b && x.b <= frames) => {
                 self.notes = n;
+                self.scale = v["scale"].as_str().and_then(Scale::parse);
                 self.bumps = v["bumps"].as_array().map(|a| a.iter().filter_map(|o| Some(Bump { at: num(o, "at")?, sigma: num(o, "sigma")?, cents: num(o, "cents")? })).collect()).unwrap_or_default();
                 true
             }
@@ -618,7 +625,11 @@ impl App {
                             n.shift = ((n.shift + step * dir) * 10.0).round() / 10.0;
                         } else {
                             let m = n.pitch + n.shift / 100.0;
-                            let target = if dir > 0.0 { (m + 1e-6).floor() + 1.0 } else { (m - 1e-6).ceil() - 1.0 };
+                            let target = match self.scale {
+                                Some(k) => k.step(m, dir as i64),
+                                None if dir > 0.0 => (m + 1e-6).floor() + 1.0,
+                                None => (m - 1e-6).ceil() - 1.0,
+                            };
                             n.shift = ((target - n.pitch) * 1000.0).round() / 10.0;
                         }
                     }
@@ -731,8 +742,13 @@ impl App {
         let (m_lo, m_hi) = (m_of(r.bottom()).floor() as i64, top.ceil() as i64);
         for m in m_lo..=m_hi {
             let y = y_of(m as f64 + 0.5);
-            if [1, 3, 6, 8, 10].contains(&m.rem_euclid(12)) {
-                p.rect_filled(Rect::from_min_size(Pos2::new(area.left(), y), Vec2::new(area.width(), ppn as f32)), 0.0, BLACK_KEY);
+            let lane = Rect::from_min_size(Pos2::new(area.left(), y), Vec2::new(area.width(), ppn as f32));
+            match self.scale {
+                // a key chosen: its lanes lit, the tonic's a little green, the others left dark
+                Some(k) if k.contains(m) => { p.rect_filled(lane, 0.0, if (m - k.root as i64).rem_euclid(12) == 0 { IN_KEY_TONIC } else { IN_KEY }); }
+                Some(_) => {}
+                None if [1, 3, 6, 8, 10].contains(&m.rem_euclid(12)) => { p.rect_filled(lane, 0.0, BLACK_KEY); }
+                None => {}
             }
             p.line_segment([Pos2::new(area.left(), y), Pos2::new(r.right(), y)], Stroke::new(if m.rem_euclid(12) == 11 { 1.0 } else { 0.5 }, GRID));
         }
@@ -1003,7 +1019,8 @@ impl App {
                         if self.snap && !mods.alt {
                             // the grabbed note lands on a semitone, the others move with it
                             let g = &d.before[d.grabbed];
-                            let target = (g.pitch + (g.shift + cents) / 100.0).round();
+                            let x = g.pitch + (g.shift + cents) / 100.0;
+                            let target = self.scale.map_or(x.round(), |k| k.nearest(x));
                             cents = (target - g.pitch) * 100.0 - g.shift;
                         }
                         v0 + cents
@@ -1101,6 +1118,7 @@ impl eframe::App for App {
                                     n.shift = -40.0;
                                 }
                                 self.sel = BTreeSet::from([i]);
+                                self.scale = std::env::var("PE_SCALE").ok().and_then(|s| Scale::parse(&s));
                                 self.t0 = at - 1.5;
                                 self.commit(before);
                             }
@@ -1154,7 +1172,30 @@ impl eframe::App for App {
                         self.start(at);
                     }
                 }
-                ui.toggle_value(&mut self.snap, "吸附：半音");
+                ui.toggle_value(&mut self.snap, "吸附");
+                // the key, by hand only: nothing here looks at the take
+                let names = ["C", "C♯", "D", "E♭", "E", "F", "F♯", "G", "A♭", "A", "B♭", "B"];
+                let label = |k: Option<Scale>| match k {
+                    None => "半音（不限調）".to_string(),
+                    Some(k) => format!("{} {}", names[k.root as usize], if k.minor { "小調" } else { "大調" }),
+                };
+                let before = self.scale;
+                let tag = ui.label("調");
+                egui::ComboBox::from_id_salt("scale").selected_text(label(self.scale)).height(480.0).show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.scale, None, label(None));
+                    for minor in [false, true] {
+                        ui.separator();
+                        for root in 0..12u8 {
+                            let k = Some(Scale { root, minor });
+                            ui.selectable_value(&mut self.scale, k, label(k));
+                        }
+                    }
+                })
+                .response
+                .labelled_by(tag.id);
+                if self.scale != before {
+                    self.dirty = true;
+                }
                 if ui.button(if self.dirty { "存檔 ●" } else { "存檔" }).clicked() {
                     self.save();
                 }
@@ -1461,6 +1502,44 @@ mod tests {
             h.key_press(Key::Num1);
             h.step();
         }
+        // a key picked by hand (C major): the arrows step through it, the drag lands in it
+        h.get_by_label("調").click();
+        h.run_steps(2);
+        h.get_by_label("C 大調").click();
+        h.run_steps(2);
+        assert_eq!(h.state().scale, Some(Scale { root: 0, minor: false }));
+        h.key_press(Key::End);
+        h.key_press(Key::R);
+        h.run_steps(2);
+        let last = h.state().notes.len() - 1;
+        let m = |h: &Harness<App>| { let n = &h.state().notes[last]; n.pitch + n.shift / 100.0 };
+        assert!((m(&h) - 60.0).abs() < 0.02, "C");
+        let mut went = Vec::new();
+        for _ in 0..3 {
+            h.key_press(Key::ArrowUp);
+            h.run_steps(2);
+            went.push(m(&h).round());
+        }
+        assert_eq!(went, vec![62.0, 64.0, 65.0], "D, E, F: no C#, no F flat");
+        for _ in 0..3 {
+            h.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+        }
+        h.run_steps(2);
+        assert!((m(&h) - 60.0).abs() < 0.02);
+        // dragged 1.2 semitones' distance from C: C# is out of the key, D is nearer than C
+        let ppn = h.state().ppn as f32;
+        let p = at(&h, last);
+        drag(&mut h, p, p - Vec2::new(0.0, 1.2 * ppn));
+        assert!((m(&h) - 62.0).abs() < 1e-4, "in the key: {}", m(&h));
+        assert!(h.state().cued.is_some_and(|c| (c - 62.0).abs() < 1e-4), "D sounded");
+        // 0.7 of a semitone: C# would be nearest, but it is out: back to C
+        h.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+        h.run_steps(2);
+        let p = at(&h, last);
+        drag(&mut h, p, p - Vec2::new(0.0, 0.7 * ppn));
+        assert!((m(&h) - 60.0).abs() < 1e-6 || (m(&h) - 60.0).abs() < 0.02, "C# is out: {}", m(&h));
+        h.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+        h.run_steps(2);
         // Ctrl+0 with one note selected: it fills the roll's width (with the margin) and sits in the middle
         h.key_press(Key::Escape);
         h.key_press(Key::ArrowRight);
@@ -1515,6 +1594,7 @@ mod tests {
         drop(h);
         let h2 = open(&path);
         assert_eq!((&h2.state().notes, &h2.state().bumps), (&notes, &bumps), "the saved project");
+        assert_eq!(h2.state().scale, Some(Scale { root: 0, minor: false }), "and its key");
         assert!(h2.state().rendered != h2.state().take.as_ref().unwrap().x, "and rendered");
         let _ = std::fs::remove_dir_all(&dir);
     }

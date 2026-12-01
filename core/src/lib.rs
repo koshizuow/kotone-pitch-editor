@@ -284,3 +284,47 @@ pub fn split_note(midi: &[f64], n: &Note, at: usize) -> Option<(Note, Note)> {
 pub fn merge_notes(midi: &[f64], first: &Note, second: &Note) -> Option<Note> {
     (first.b == second.a).then(|| Note { a: first.a, b: second.b, pitch: note_pitch(midi, first.a, second.b), ..first.clone() })
 }
+
+/// A key chosen by hand for snapping (never guessed from the take): its tonic (0 = C) and major or (natural) minor
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Scale {
+    pub root: u8,
+    pub minor: bool,
+}
+
+impl Scale {
+    const MAJOR: [i64; 7] = [0, 2, 4, 5, 7, 9, 11];
+    const MINOR: [i64; 7] = [0, 2, 3, 5, 7, 8, 10];
+
+    /// whether this MIDI note (an integer) is in the scale
+    pub fn contains(&self, m: i64) -> bool {
+        let steps = if self.minor { &Self::MINOR } else { &Self::MAJOR };
+        steps.contains(&(m - self.root as i64).rem_euclid(12))
+    }
+
+    /// the scale note nearest a pitch (MIDI, fractional); halfway between two, the lower
+    pub fn nearest(&self, x: f64) -> f64 {
+        let c = x.round() as i64;
+        (c - 2..=c + 2).filter(|&m| self.contains(m)).map(|m| m as f64).min_by(|a, b| ((a - x).abs(), *a).partial_cmp(&((b - x).abs(), *b)).unwrap()).unwrap()
+    }
+
+    /// the next scale note strictly above (dir 1) or below (dir -1) a pitch
+    pub fn step(&self, x: f64, dir: i64) -> f64 {
+        let mut m = if dir > 0 { (x + 1e-6).floor() as i64 + 1 } else { (x - 1e-6).ceil() as i64 - 1 };
+        while !self.contains(m) {
+            m += dir;
+        }
+        m as f64
+    }
+
+    /// as written in the project and shown: "C major", "A minor"
+    pub fn name(&self) -> String {
+        format!("{} {}", ["C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B"][self.root as usize % 12], if self.minor { "minor" } else { "major" })
+    }
+
+    pub fn parse(s: &str) -> Option<Scale> {
+        let (r, m) = s.split_once(' ')?;
+        let root = ["C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B"].iter().position(|n| *n == r)? as u8;
+        Some(Scale { root, minor: match m { "minor" => true, "major" => false, _ => return None } })
+    }
+}
