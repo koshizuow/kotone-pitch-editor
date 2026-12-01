@@ -89,8 +89,8 @@ impl Output for HostOutput {
         let rate = self.inner.rate().max(1.0);
         (s.playing.load(Ordering::Relaxed), (s.position.load(Ordering::Relaxed) - self.at as i64).max(0) as f64 / rate)
     }
-    fn cue(&self, midi: f64) {
-        *self.inner.shared.cue.lock().unwrap() = Some(Arc::new(kotone::tone(midi, self.inner.rate())));
+    fn cue(&self, sound: Arc<Vec<f32>>, rate: u32) {
+        *self.inner.shared.cue.lock().unwrap() = Some(Arc::new(kotone::resample(&sound, rate as f64, self.inner.rate())));
     }
     fn describe(&self) -> String {
         kotone::settings().lang.text().daw.into()
@@ -119,8 +119,8 @@ impl Output for AraOutput {
             _ => (false, 0.0),
         }
     }
-    fn cue(&self, midi: f64) {
-        *self.inner.shared.cue.lock().unwrap() = Some(Arc::new(kotone::tone(midi, self.inner.rate())));
+    fn cue(&self, sound: Arc<Vec<f32>>, rate: u32) {
+        *self.inner.shared.cue.lock().unwrap() = Some(Arc::new(kotone::resample(&sound, rate as f64, self.inner.rate())));
     }
     fn describe(&self) -> String {
         kotone::settings().lang.text().daw.into()

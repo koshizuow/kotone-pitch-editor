@@ -42,8 +42,8 @@ impl Output for Device {
     fn state(&self) -> (bool, f64) {
         self.0.state()
     }
-    fn cue(&self, midi: f64) {
-        self.0.cue(midi)
+    fn cue(&self, sound: Arc<Vec<f32>>, rate: u32) {
+        self.0.cue(&sound, rate)
     }
     fn describe(&self) -> String {
         format!("{}（{} Hz）", self.0.device_name, self.0.device_rate)

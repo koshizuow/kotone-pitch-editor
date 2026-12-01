@@ -61,9 +61,9 @@ impl Player {
         self.shared.lock().unwrap().playing = false;
     }
 
-    /// a short tone at this pitch (MIDI), over the playback if any; a new one cuts the last
-    pub fn cue(&self, midi: f64) {
-        let t = crate::tone(midi, self.device_rate as f64);
+    /// a short sound (mono at `rate`) over the playback if any; a new one cuts the last
+    pub fn cue(&self, sound: &[f32], rate: u32) {
+        let t = crate::resample(sound, rate as f64, self.device_rate as f64);
         let mut s = self.shared.lock().unwrap();
         (s.cue, s.cue_at) = (Arc::new(t), 0);
     }

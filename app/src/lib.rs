@@ -17,14 +17,15 @@ use egui::{Color32, Key, Pos2, Rect, Sense, Stroke, Vec2};
 use std::sync::Arc;
 
 /// Where the editor's sound goes: a buffer (mono at the take's rate) played from a place, swapped at the same
-/// place, stopped; the place read back; a short tone over it to audition a pitch
+/// place, stopped; the place read back; a short sound over it to audition a pitch (a tone, or a note as edited)
 pub trait Output {
     fn play(&self, buf: Arc<Vec<f32>>, rate: u32, from: f64);
     fn swap(&self, buf: Arc<Vec<f32>>);
     fn stop(&self);
     /// (playing, seconds)
     fn state(&self) -> (bool, f64);
-    fn cue(&self, midi: f64);
+    /// `sound` (mono at `rate`) over whatever plays; a new one cuts the last
+    fn cue(&self, sound: Arc<Vec<f32>>, rate: u32);
     /// shown in the status line when it opens
     fn describe(&self) -> String;
 }
@@ -238,8 +239,12 @@ pub struct App {
     /// the audio output, opened at the first play (none in the tests)
     player: Option<Box<dyn Output>>,
     open_output: OpenOutput,
-    /// the last pitch auditioned (MIDI)
+    /// the last pitch auditioned (MIDI), and the note when it was the note itself (with its length in samples)
     cued: Option<f64>,
+    cued_note: Option<(usize, usize)>,
+    /// (tests) the last cue's sound
+    #[cfg(test)]
+    last_cue: Vec<f32>,
     /// the take and the render as the player reads them
     take32: std::sync::Arc<Vec<f32>>,
     rend32: std::sync::Arc<Vec<f32>>,
@@ -389,6 +394,25 @@ fn load(path: String, models: String) -> Result<Take, String> {
     analyse(&stem, x, rate, &models, None)
 }
 
+/// how much of a note is heard when it is auditioned (seconds)
+const CUE_NOTE: f64 = 1.5;
+
+/// `x` at rate `from` read at rate `to` (linear between samples; for the cues)
+pub fn resample(x: &[f32], from: f64, to: f64) -> Vec<f32> {
+    if (from - to).abs() < 1e-9 || x.len() < 2 {
+        return x.to_vec();
+    }
+    let n = ((x.len() - 1) as f64 * to / from).floor() as usize + 1;
+    (0..n)
+        .map(|j| {
+            let p = j as f64 * from / to;
+            let i = (p.floor() as usize).min(x.len() - 2);
+            let f = (p - i as f64) as f32;
+            x[i] + (x[i + 1] - x[i]) * f
+        })
+        .collect()
+}
+
 /// the cue: 0.35 s of a soft tone (a few harmonics, falling off), a 5 ms rise, an exponential fall, the last 20 ms
 /// faded to nothing; peak about -14 dBFS
 pub fn tone(midi: f64, rate: f64) -> Vec<f32> {
@@ -506,6 +530,9 @@ impl App {
             player: None,
             open_output,
             cued: None,
+            cued_note: None,
+            #[cfg(test)]
+            last_cue: Vec::new(),
             take32: Default::default(),
             rend32: Default::default(),
             drag: None,
@@ -687,8 +714,47 @@ impl App {
     /// a short tone at this pitch (MIDI), over the playback if any (the tests only note it)
     fn cue(&mut self, m: f64) {
         self.cued = Some(m);
+        self.cued_note = None;
+        self.sound(tone(m, 48000.0), 48000);
+    }
+
+    /// note `i` as it sounds with the edits as they are now (its first CUE_NOTE seconds), over the playback if any:
+    /// pressed, and at each semitone it is dragged to. Only that note goes through PSOLA (a few milliseconds), apart
+    /// from the renderer, so it is heard at once.
+    fn cue_note(&mut self, i: usize) {
+        let Some(t) = &self.take else { return };
+        let n = &self.notes[i];
+        let (rate, len) = (t.rate, t.x.len());
+        let s0 = frame_sample(n.a, rate).min(len);
+        let s1 = frame_sample(n.b, rate).min(len).min(s0 + (CUE_NOTE * rate as f64) as usize);
+        if s1 < s0 + 64 {
+            return;
+        }
+        let off = offsets_with(&self.notes, &self.bumps, &t.midi);
+        let mut y = if off[n.a.min(off.len() - 1)..n.b.min(off.len())].iter().any(|c| *c != 0.0) {
+            psola::shift(&t.x, rate, &t.f0, &off, s0, s1)
+        } else {
+            t.x[s0..s1].to_vec()
+        };
+        // the note's gain, a 5 ms rise and a 30 ms fall
+        let g = 10f64.powf(n.gain / 20.0);
+        let (rise, fall, m) = (0.005 * rate as f64, 0.03 * rate as f64, y.len());
+        for (k, v) in y.iter_mut().enumerate() {
+            *v *= g * (k as f64 / rise).min(1.0) * ((m - k) as f64 / fall).min(1.0);
+        }
+        self.cued = Some(n.pitch + n.shift / 100.0);
+        self.cued_note = Some((i, m));
+        self.sound(y.into_iter().map(|v| v as f32).collect(), rate);
+    }
+
+    /// a cue to the output (the tests only note it)
+    fn sound(&mut self, s: Vec<f32>, rate: u32) {
+        #[cfg(test)]
+        {
+            self.last_cue = s.clone();
+        }
         if !cfg!(test) && self.open_player() {
-            self.player.as_ref().unwrap().cue(m);
+            self.player.as_ref().unwrap().cue(Arc::new(s), rate);
         }
     }
 
@@ -1247,6 +1313,12 @@ impl App {
         // a drag counts from where the button went down (egui starts it only after a few pixels: counting from there
         // lost that distance)
         let pos_down = if resp.drag_started() { ui.input(|i| i.pointer.press_origin()).or(pos) } else { pos };
+        // the pitch tool: a note pressed sounds as it is now
+        if self.tool == Tool::Pitch && resp.hovered() && ui.input(|i| i.pointer.primary_pressed()) {
+            if let Some(i) = ui.input(|i| i.pointer.press_origin()).and_then(|c| self.note_at(t_of(c.x), m_of(c.y))) {
+                self.cue_note(i);
+            }
+        }
         if let (true, Some(c)) = (resp.clicked() || resp.drag_started(), pos_down) {
             if c.x < area.left() && c.y >= area.top() {
                 // a piano key: it sounds (on the right of a black key's lane the white key is there, as drawn)
@@ -1359,7 +1431,7 @@ impl App {
                 };
                 App::set(&mut self.notes[k], self.tool, v);
             }
-            // the pitch tool: the grabbed note sounds at each semitone it reaches
+            // the pitch tool: the grabbed note sounds at each semitone it reaches, moved there
             if self.tool == Tool::Pitch {
                 let g = &self.notes[d.grabbed];
                 let m = g.pitch + g.shift / 100.0;
@@ -1369,8 +1441,10 @@ impl App {
             }
         }
         if let Some(m) = reached {
-            self.drag.as_mut().unwrap().cued = m.round() as i64;
-            self.cue(m);
+            let d = self.drag.as_mut().unwrap();
+            d.cued = m.round() as i64;
+            let g = d.grabbed;
+            self.cue_note(g);
         }
         if let (Some((_, c0, cents0, at0, made)), Some(c), Some(i)) = (&self.bump_drag, pos, self.sel_bump) {
             let frames = n_frames as f64;
@@ -1630,6 +1704,16 @@ mod tests {
     use egui_kittest::kittest::Queryable;
     use egui_kittest::Harness;
 
+    /// the cues reach the output at its rate: the same length in time, the same values at the same times
+    #[test]
+    fn cues_are_resampled() {
+        let x: Vec<f32> = (0..441).map(|i| i as f32).collect();
+        let y = resample(&x, 44100.0, 48000.0);
+        assert_eq!(y.len(), 479); // the last sample at 478 / 48000 s, within the 440 / 44100 s of x
+        assert!((y[48] - 44.1).abs() < 1e-3 && (y[478] - 439.1625).abs() < 1e-3, "{} {}", y[48], y[478]);
+        assert_eq!(resample(&x, 48000.0, 48000.0), x);
+    }
+
     /// a made take in a temporary folder (4 s at 48 kHz: A3 from 0.5 s to 1.5 s, C4 to 2.5 s, five harmonics) with its
     /// f0 in the cache folder, so the app opens it without the network
     fn take(dir: &std::path::Path) -> String {
@@ -1806,6 +1890,24 @@ mod tests {
         assert!((a.notes[0].pitch + a.notes[0].shift / 100.0 - 58.0).abs() < 1e-3, "snapped: shift {}", a.notes[0].shift);
         assert!(a.sel.contains(&0) && a.dirty);
         assert_eq!(a.cued, Some(58.0), "the semitone reached sounded");
+        // the note itself sounded there (1 s at 48 kHz: the whole note), not a tone
+        assert_eq!(a.cued_note, Some((0, 48000)), "the note itself sounded");
+        // and at the render's pitch: the period of the cue's middle against the render's there (PSOLA started at the
+        // note, not with the render's context, so the waveforms are not aligned sample for sample)
+        {
+            let s0 = frame_sample(50, 48000);
+            let period = |x: &dyn Fn(usize) -> f64| {
+                // the lag of the autocorrelation's peak between 2 and 6 ms (one period, not two), over 0.3 s in the middle
+                let (a, n) = (12000, 14400);
+                let r = |lag: usize| (a..a + n).map(|k| x(k) * x(k + lag)).sum::<f64>();
+                (96..300).max_by(|&p, &q| r(p).total_cmp(&r(q))).unwrap()
+            };
+            let (cue, out) = (&a.last_cue, &a.rendered);
+            let (pc, pr) = (period(&|k| cue[k] as f64), period(&|k| out[s0 + k]));
+            let want = 48000.0 / (440.0 * 2f64.powf((58.0 - 69.0) / 12.0));
+            eprintln!("periods: cue {pc}, render {pr}, A#3 {want:.1} samples");
+            assert!(pc == pr && (pc as f64 - want).abs() < 1.0, "the cue at the render's pitch: {pc} {pr} {want}");
+        }
         let (x, y) = (&a.take.as_ref().unwrap().x, &a.rendered);
         let differs = |s0: usize, s1: usize| (s0..s1).any(|i| (x[i] - y[i]).abs() > 1e-4);
         assert!(differs(30000, 60000), "the note's audio changed");
