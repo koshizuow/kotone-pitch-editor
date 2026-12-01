@@ -263,7 +263,7 @@ fn app_dir(cache: bool) -> std::path::PathBuf {
     } else {
         env("XDG_CONFIG_HOME").unwrap_or_else(|| home().join(".config"))
     };
-    base.join("pitch-editor")
+    base.join("kotone")
 }
 
 /// a note's name with its octave: middle C (MIDI 60) is C4, or C3 as Yamaha and Cubase write it
@@ -1311,7 +1311,7 @@ impl App {
         }
         egui::Panel::top("bar").exact_size(44.0).show(root, |ui| {
             ui.horizontal_centered(|ui| {
-                ui.label(egui::RichText::new("修音編輯器").strong());
+                ui.label(egui::RichText::new("Kotone").strong());
                 ui.label(egui::RichText::new(match &self.take {
                     Some(t) => format!("{} · {} Hz", self.name, t.rate),
                     None => self.name.clone(),
@@ -1464,7 +1464,7 @@ mod tests {
         let mut w = hound::WavWriter::create(&path, hound::WavSpec { channels: 1, sample_rate: rate, bits_per_sample: 32, sample_format: hound::SampleFormat::Float }).unwrap();
         x.iter().for_each(|v| w.write_sample(*v).unwrap());
         w.finalize().unwrap();
-        let cache = dir.join("cache/pitch-editor");
+        let cache = dir.join("cache/kotone");
         std::fs::create_dir_all(&cache).unwrap();
         let xs: Vec<f64> = x.iter().map(|v| *v as f64).collect();
         std::fs::write(cache.join(cache_name("made", &xs, rate)), f0.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
@@ -1596,7 +1596,7 @@ mod tests {
 
     #[test]
     fn the_editor_by_mouse_and_keys() {
-        let dir = std::env::temp_dir().join(format!("pitch-editor-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("kotone-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = take(&dir);

@@ -13,7 +13,7 @@ use clap_sys::plugin::clap_plugin;
 use clap_sys::process::*;
 use clap_sys::stream::*;
 use clap_sys::version::CLAP_VERSION;
-use pitch_editor_plugin::clap::clap_entry;
+use kotone_plugin::clap::clap_entry;
 use std::ffi::{c_char, c_void, CStr};
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -110,7 +110,7 @@ unsafe fn make() -> *const clap_plugin {
     assert!(!f.is_null());
     assert_eq!(((*f).get_plugin_count.unwrap())(f), 1);
     let d = ((*f).get_plugin_descriptor.unwrap())(f, 0);
-    assert_eq!(CStr::from_ptr((*d).id).to_str().unwrap(), "pitch-editor.capture");
+    assert_eq!(CStr::from_ptr((*d).id).to_str().unwrap(), "kotone.pitch-editor");
     let p = ((*f).create_plugin.unwrap())(f, host(), (*d).id);
     assert!(!p.is_null() && ((*p).init.unwrap())(p));
     assert!(((*p).activate.unwrap())(p, RATE, 1, 4096));
@@ -232,10 +232,10 @@ fn a_saved_project_plays_rendered() {
             .collect();
         let f0 = vec![220.0; 200];
         let project = r#"{"version":1,"scale":null,"notes":[{"a":10,"b":190,"pitch":57,"shift":100,"mod":1,"drift":1,"gain":0}],"bumps":[]}"#.to_string();
-        let want = pitch_editor::render_project(&take, rate, &f0, &project).unwrap();
+        let want = kotone::render_project(&take, rate, &f0, &project).unwrap();
         assert!(want.iter().zip(&take).any(|(a, b)| (a - b).abs() > 1e-3), "the edit changes the sound");
         let at = RATE as usize; // the take from 1 s on the song
-        let saved = pitch_editor_plugin::state::Saved { rate, at: at as u64, take: take.clone(), f0, project };
+        let saved = kotone_plugin::state::Saved { rate, at: at as u64, take: take.clone(), f0, project };
         let st: &clap_plugin_state = ext(p, CLAP_EXT_STATE);
         let mut inp = In(saved.to_bytes(), 0);
         let is = clap_istream { ctx: &mut inp as *mut _ as *mut c_void, read: Some(i_read) };
@@ -257,7 +257,7 @@ fn a_saved_project_plays_rendered() {
 }
 
 /// the time `process` takes on denormal input against normal input (the validator's figure includes making its own
-/// denormal input); run in release: cargo test --release -p pitch-editor-plugin -- --ignored denormal --nocapture
+/// denormal input); run in release: cargo test --release -p kotone-plugin -- --ignored denormal --nocapture
 #[test]
 #[ignore]
 fn denormal_input_costs_nothing_extra() {

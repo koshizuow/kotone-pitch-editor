@@ -5,5 +5,5 @@ set -e
 cd "$(dirname "$0")"
 [ -f local.env ] && . ./local.env
 export PATH=$HOME/.cargo/bin:$PATH NCNN_DIR PE_MODELS
-cargo build --release -p pitch-editor
-exec ./target/release/pitch-editor "$@"
+cargo build --release -p kotone
+exec ./target/release/kotone "$@"

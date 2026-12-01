@@ -1,4 +1,4 @@
--- Ardour (headless): the dummy backend's sine on a track's input, the Pitch Editor VST3 on it, Capture on, the
+-- Ardour (headless): the dummy backend's sine on a track's input, the Kotone VST3 on it, Capture on, the
 -- transport rolled 3 s, Capture off, the session saved
 AudioEngine:set_backend ("None (Dummy)", "", "")
 print ("device", pcall (function () return AudioEngine:set_device_name ("Sine Wave") end))
@@ -6,7 +6,7 @@ local s = create_session (os.getenv ("PE_TEST_DIR") .. "/sess", "sess", 48000)
 assert (s, "session")
 local tl = s:new_audio_track (1, 2, nil, 1, "take", ARDOUR.PresentationInfo.max_order, ARDOUR.TrackMode.Normal, true)
 local t = tl:front ()
-local p = ARDOUR.LuaAPI.new_plugin (s, "Pitch Editor", ARDOUR.PluginType.VST3, "")
+local p = ARDOUR.LuaAPI.new_plugin (s, "Kotone", ARDOUR.PluginType.VST3, "")
 print ("plugin", p:isnil () and "missing" or p:display_name ())
 assert (not p:isnil ())
 t:add_processor_by_index (p, 0, nil, true)

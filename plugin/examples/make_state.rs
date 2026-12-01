@@ -1,7 +1,7 @@
 //! A plug-in state with an edit, for testing a host's render: the take, its f0, and a project with the longest note
 //! up a semitone; also what the render must be (the take rendered with that project, without a window).
 //!
-//!     cargo run -p pitch-editor-plugin --example make_state -- TAKE.wav F0.f64 OUT.state EXPECTED.f32
+//!     cargo run -p kotone-plugin --example make_state -- TAKE.wav F0.f64 OUT.state EXPECTED.f32
 use pitch_core::{notes, to_midi};
 
 fn main() {
@@ -19,9 +19,9 @@ fn main() {
     let i = (0..ns.len()).max_by_key(|&i| ns[i].b - ns[i].a).expect("a note");
     ns[i].shift = 100.0;
     eprintln!("{} notes; note {i} ({}..{} frames, MIDI {:.2}) up a semitone", ns.len(), ns[i].a, ns[i].b, ns[i].pitch);
-    let project = pitch_editor::project_json(&ns, &[], None);
-    let expected = pitch_editor::render_project(&take, spec.sample_rate, &f0, &project).expect("renders");
-    let saved = pitch_editor_plugin::state::Saved { rate: spec.sample_rate, at: 0, take, f0, project };
+    let project = kotone::project_json(&ns, &[], None);
+    let expected = kotone::render_project(&take, spec.sample_rate, &f0, &project).expect("renders");
+    let saved = kotone_plugin::state::Saved { rate: spec.sample_rate, at: 0, take, f0, project };
     std::fs::write(&a[3], saved.to_bytes()).unwrap();
     std::fs::write(&a[4], expected.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
 }

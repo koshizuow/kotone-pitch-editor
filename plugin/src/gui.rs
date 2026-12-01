@@ -6,7 +6,7 @@ use crate::clap::{gui_of, HostPtr, Inner};
 use baseview::dpi::PhysicalSize;
 use clap_sys::ext::gui::*;
 use clap_sys::plugin::clap_plugin;
-use pitch_editor::{App, OnChange, Output, Source};
+use kotone::{App, OnChange, Output, Source};
 use raw_window_handle::{HandleError, HasWindowHandle, RawWindowHandle, WindowHandle};
 use std::ffi::{c_char, CStr};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -88,7 +88,7 @@ impl Output for HostOutput {
         (s.playing.load(Ordering::Relaxed), (s.position.load(Ordering::Relaxed) - self.at as i64).max(0) as f64 / rate)
     }
     fn cue(&self, midi: f64) {
-        *self.inner.shared.cue.lock().unwrap() = Some(Arc::new(pitch_editor::tone(midi, self.inner.rate())));
+        *self.inner.shared.cue.lock().unwrap() = Some(Arc::new(kotone::tone(midi, self.inner.rate())));
     }
     fn describe(&self) -> String {
         "DAW（用 DAW 的播放鍵）".into()
@@ -358,7 +358,7 @@ unsafe extern "C" fn set_parent(p: *const clap_plugin, window: *const clap_windo
     let parent = Parent(raw);
     let (pw, ph) = g.physical();
     // (zoomed by the host's scale from the start, the system's scale taken as 1: corrected on the first frame if not)
-    let settings = egui_baseview::EguiWindowSettings::new().with_title("Pitch Editor").with_size(PhysicalSize::new(pw, ph)).with_resizable(true).with_parent(&parent).with_zoom_factor(g.scale() as f32);
+    let settings = egui_baseview::EguiWindowSettings::new().with_title("Kotone").with_size(PhysicalSize::new(pw, ph)).with_resizable(true).with_parent(&parent).with_zoom_factor(g.scale() as f32);
     let host = baseview::host::Host::new().with_main_thread(Caller(inner.host));
     let editor = Editor { frames: 0, inner, app: None, gen: u64::MAX, ctx: None, scale: g.scale.clone(), pending: g.pending.clone() };
     let r = egui_baseview::EguiWindow::create_with_host(settings, editor, Some(host));

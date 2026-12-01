@@ -33,9 +33,9 @@ struct Desc(clap_plugin_descriptor);
 unsafe impl Sync for Desc {}
 static DESC: Desc = Desc(clap_plugin_descriptor {
     clap_version: CLAP_VERSION,
-    id: c"pitch-editor.capture".as_ptr(),
-    name: c"Pitch Editor".as_ptr(),
-    vendor: c"pitch-editor".as_ptr(),
+    id: c"kotone.pitch-editor".as_ptr(),
+    name: c"Kotone".as_ptr(),
+    vendor: c"Kotone".as_ptr(),
     url: c"".as_ptr(),
     manual_url: c"".as_ptr(),
     support_url: c"".as_ptr(),
@@ -229,7 +229,7 @@ impl Inner {
         if project.is_empty() || f0.is_empty() {
             return;
         }
-        if let Some(out) = pitch_editor::render_project(&take, rate, &f0, &project) {
+        if let Some(out) = kotone::render_project(&take, rate, &f0, &project) {
             self.play(at, Arc::new(out));
         }
     }
@@ -585,9 +585,9 @@ static FACTORY: clap_plugin_factory = clap_plugin_factory {
 /// where the plug-in file is (given to the entry by the host)
 static PLUGIN_PATH: Mutex<String> = Mutex::new(String::new());
 
-/// the pitch model's folder: PE_MODELS; else the first with the model of: `pitch-editor-models` beside the plug-in
-/// file, beside the .vst3 bundle the file is in, and the user's data folder (~/.local/share/pitch-editor/models,
-/// %LOCALAPPDATA%\pitch-editor\models)
+/// the pitch model's folder: PE_MODELS; else the first with the model of: `kotone-models` beside the plug-in
+/// file, beside the .vst3 bundle the file is in, and the user's data folder (~/.local/share/kotone/models,
+/// %LOCALAPPDATA%\kotone\models)
 fn models_dir() -> String {
     if let Ok(m) = std::env::var("PE_MODELS") {
         return m;
@@ -595,17 +595,17 @@ fn models_dir() -> String {
     let file = std::path::PathBuf::from(PLUGIN_PATH.lock().unwrap().clone());
     let mut tries: Vec<std::path::PathBuf> = Vec::new();
     if let Some(d) = file.parent() {
-        tries.push(d.join("pitch-editor-models"));
+        tries.push(d.join("kotone-models"));
     }
     if let Some(bundle) = file.ancestors().find(|a| a.extension().is_some_and(|e| e.eq_ignore_ascii_case("vst3"))) {
         if let Some(d) = bundle.parent() {
-            tries.push(d.join("pitch-editor-models"));
+            tries.push(d.join("kotone-models"));
         }
     }
     let env = |k: &str| std::env::var_os(k).map(std::path::PathBuf::from);
     let data = if cfg!(windows) { env("LOCALAPPDATA") } else { env("XDG_DATA_HOME").or_else(|| env("HOME").map(|h| h.join(".local/share"))) };
     if let Some(d) = data {
-        tries.push(d.join("pitch-editor").join("models"));
+        tries.push(d.join("kotone").join("models"));
     }
     tries.iter().find(|d| d.join("rmvpe.ncnn.param").exists()).or(tries.first()).map(|d| d.to_string_lossy().into_owned()).unwrap_or_default()
 }

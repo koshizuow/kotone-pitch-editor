@@ -1,8 +1,8 @@
 [package]
-name = "pitch-editor"
+name = "kotone"
 version = "0.1.0"
 edition = "2021"
-description = "The pitch editor: the editor on pitch-core and pitch-track, in its own window or a plug-in's"
+description = "Kotone, a pitch editor: the editor on pitch-core and pitch-track, in its own window or a plug-in's"
 
 [features]
 default = ["standalone"]
@@ -19,7 +19,7 @@ eframe = { version = "0.37.0", optional = true }
 cpal = { version = "0.18.2", optional = true }
 
 [[bin]]
-name = "pitch-editor"
+name = "kotone"
 required-features = ["standalone"]
 
 [dev-dependencies]

@@ -1880,6 +1880,38 @@ dependencies = [
 ]
 
 [[package]]
+name = "kotone"
+version = "0.1.0"
+dependencies = [
+ "cpal",
+ "eframe",
+ "egui",
+ "egui_kittest",
+ "hound",
+ "pitch-core",
+ "pitch-track",
+ "serde_json",
+]
+
+[[package]]
+name = "kotone-plugin"
+version = "0.1.0"
+dependencies = [
+ "baseview",
+ "clap-sys",
+ "clap-wrapper",
+ "egui",
+ "egui-baseview",
+ "egui_glow",
+ "hound",
+ "kotone",
+ "libloading",
+ "pitch-core",
+ "raw-window-handle",
+ "x11rb",
+]
+
+[[package]]
 name = "kurbo"
 version = "0.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2781,38 +2813,6 @@ name = "pitch-core"
 version = "0.1.0"
 dependencies = [
  "serde_json",
-]
-
-[[package]]
-name = "pitch-editor"
-version = "0.1.0"
-dependencies = [
- "cpal",
- "eframe",
- "egui",
- "egui_kittest",
- "hound",
- "pitch-core",
- "pitch-track",
- "serde_json",
-]
-
-[[package]]
-name = "pitch-editor-plugin"
-version = "0.1.0"
-dependencies = [
- "baseview",
- "clap-sys",
- "clap-wrapper",
- "egui",
- "egui-baseview",
- "egui_glow",
- "hound",
- "libloading",
- "pitch-core",
- "pitch-editor",
- "raw-window-handle",
- "x11rb",
 ]
 
 [[package]]

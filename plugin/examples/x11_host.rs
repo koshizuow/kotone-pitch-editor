@@ -2,7 +2,7 @@
 //! its C entry, a state loaded (a take and its f0), the editor opened in the window, a few seconds of the host's
 //! main-thread callbacks and playing blocks, then the screen saved with ImageMagick's `import`.
 //!
-//!     cargo run -p pitch-editor-plugin --example x11_host -- TAKE.wav F0.f64 OUT.png [SECONDS]
+//!     cargo run -p kotone-plugin --example x11_host -- TAKE.wav F0.f64 OUT.png [SECONDS]
 //! (on a virtual screen: xvfb-run -a -s "-screen 0 1280x800x24" …; PE_MODELS as for the plug-in;
 //! PE_CLAP=FILE.clap loads that file as a host does, instead of the plug-in built into this program;
 //! PE_HOST_SCALE=1.75 gives the window that scale before it opens, PE_HOST_SCALE_LATE=1.75 after)
@@ -12,8 +12,8 @@ use clap_sys::factory::plugin_factory::*;
 use clap_sys::host::clap_host;
 use clap_sys::stream::clap_istream;
 use clap_sys::version::CLAP_VERSION;
-use pitch_editor_plugin::clap::clap_entry;
-use pitch_editor_plugin::state::Saved;
+use kotone_plugin::clap::clap_entry;
+use kotone_plugin::state::Saved;
 use std::ffi::{c_char, c_void};
 use std::sync::atomic::{AtomicBool, Ordering};
 use x11rb::connection::Connection;

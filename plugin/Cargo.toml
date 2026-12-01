@@ -1,8 +1,8 @@
 [package]
-name = "pitch-editor-plugin"
+name = "kotone-plugin"
 version = "0.1.0"
 edition = "2021"
-description = "The pitch editor as a CLAP plug-in (capture mode: the take is recorded from the track as the host plays)"
+description = "Kotone as a CLAP plug-in (capture mode: the take is recorded from the track as the host plays)"
 
 [lib]
 crate-type = ["cdylib", "rlib"]
@@ -10,7 +10,7 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 pitch-core = { path = "../core" }
 clap-sys = "0.6.0"
-pitch-editor = { path = "../app", default-features = false }
+kotone = { path = "../app", default-features = false }
 egui = "0.37.0"
 egui-baseview = { version = "0.9.0", features = ["opengl"] }
 baseview = "0.4.2"

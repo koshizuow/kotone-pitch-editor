@@ -1,4 +1,4 @@
--- REAPER test of the Pitch Editor plug-in (CLAP and VST3), by offline renders (no audio device needed): two tracks
+-- REAPER test of the Kotone plug-in (CLAP and VST3), by offline renders (no audio device needed): two tracks
 -- with the take, the plug-in on each; render with Capture on (captured), Capture off (the take made), the project
 -- saved, render again (the take played in place: the same sound), the windows opened; waits for screenshots, quits.
 local dir = os.getenv ("PE_TEST_DIR") .. "/"  -- holds take.wav; results go to out/
@@ -12,7 +12,7 @@ while true do
   local ok, name = reaper.EnumInstalledFX(n)
   if not ok then break end
   n = n + 1
-  if name:find("Pitch Editor") then found[#found + 1] = name end
+  if name:find("Kotone") then found[#found + 1] = name end
 end
 log("installed FX " .. n .. "; ours: " .. table.concat(found, " | "))
 local tr = {}
@@ -23,7 +23,7 @@ for i = 0, 1 do
   reaper.SetEditCurPos(0, false, false)
   reaper.InsertMedia(dir .. "take.wav", 0)
 end
-local names = { "CLAP: Pitch Editor", "VST3: Pitch Editor" }
+local names = { "CLAP: Kotone", "VST3: Kotone" }
 local fx = {}
 for i = 1, 2 do
   fx[i] = reaper.TrackFX_AddByName(tr[i], names[i], false, -1)
