@@ -1,4 +1,9 @@
-# pitch-editor (P0)
+# Kotone (kotone-pitch-editor)
+
+Kotone (琴音) is a pitch editor for recorded vocals: the notes are moved by hand, nothing is tuned automatically. A
+standalone window and a CLAP / VST3 plug-in (capture mode). The P0 prototype below (Python) is frozen.
+
+## P0 prototype
 
 A note-based manual pitch editor prototype: the program finds the notes, a person moves them (no automatic tuning).
 Python on Linux; the editor is a web page served on the LAN. Plan and decisions: the working notes
@@ -52,16 +57,16 @@ reads, window-sum normalised) and the renderer (spans with context, exact entry,
 to the Praat prototype, `tests/quality.py` compares HNR and the spectral envelope; `core/tests/psola.rs` runs on a
 made voice.
 
-`plugin/` (crate `pitch-editor-plugin`): the editor as a CLAP plug-in in capture mode. Turn on Capture (the
+`plugin/` (crate `kotone-plugin`): the editor as a CLAP plug-in in capture mode. Turn on Capture (the
 button above the editor, or the parameter) and play the track in the host: it is recorded by song position; turn it
 off and it becomes the take, edited in the same editor, its render played in place of the track over that stretch.
 The take, its f0 and the edits are kept in the host's project; a loaded project is rendered without opening the
-window. The build's `libpitch_editor_plugin.so` / `.dll` is the `.clap` file; the pitch model goes in
-`pitch-editor-models/` beside it (or PE_MODELS). `cargo test -p pitch-editor-plugin` drives it through its C entry;
+window. The build's `libkotone_plugin.so` / `.dll` is the `.clap` file; the pitch model goes in
+`kotone-models/` beside it (or PE_MODELS). `cargo test -p kotone-plugin` drives it through its C entry;
 `examples/x11_host.rs` opens its window in a bare X11 window (PE_CLAP=FILE.clap loads the built file as a host
 does). Not yet: VST3, ARA, starting the host's transport from the editor.
 
-`app/` (crate `pitch-editor`): the native window (egui / eframe), look C. `./run.sh TAKE.wav`. Tools 1 pitch,
+`app/` (crate `kotone`): the native window (egui / eframe), look C. `./run.sh TAKE.wav`. Tools 1 pitch,
 2 vibrato, 3 drift, 4 gain, 5 scissors, 6 push (a Gaussian push on the pitch; [ ] its width); X cut (Shift+X at the playhead), J join, R reset, arrows, Ctrl+Z, Space,
 B; Home/End; Ctrl+0 fits the view to the selection, Ctrl+Shift+0 to everything; Up/Down a semitone (or the next note
 of the key), Alt 5 cents, Ctrl+Shift 1 cent; the right button opens the tools. A key can be chosen by hand for the snap
@@ -69,5 +74,5 @@ of the key), Alt 5 cents, Ctrl+Shift 1 cent; the right button opens the tools. A
 reaches. A box by dragging on empty space. Playback: the default output through cpal (the playhead from the samples
 played; a new render is swapped in at the same place); Ctrl+S saves the project beside the take (TAKE.wav.pe.json, read again on
 opening), Ctrl+E exports TAKE_edited.wav (24-bit, the take's rate).
-`cargo test -p pitch-editor` drives the window by mouse and keys on a made take (egui_kittest). `tests/app_shot.sh TAKE.wav OUT.png` opens it on a virtual
+`cargo test -p kotone` drives the window by mouse and keys on a made take (egui_kittest). `tests/app_shot.sh TAKE.wav OUT.png` opens it on a virtual
 screen with a demo edit and checks the picture.
