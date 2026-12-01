@@ -567,12 +567,29 @@ static FACTORY: clap_plugin_factory = clap_plugin_factory {
 /// where the plug-in file is (given to the entry by the host)
 static PLUGIN_PATH: Mutex<String> = Mutex::new(String::new());
 
-/// the pitch model's folder: PE_MODELS, else `pitch-editor-models` beside the plug-in file
+/// the pitch model's folder: PE_MODELS; else the first with the model of: `pitch-editor-models` beside the plug-in
+/// file, beside the .vst3 bundle the file is in, and the user's data folder (~/.local/share/pitch-editor/models,
+/// %LOCALAPPDATA%\pitch-editor\models)
 fn models_dir() -> String {
-    std::env::var("PE_MODELS").unwrap_or_else(|_| {
-        let p = PLUGIN_PATH.lock().unwrap().clone();
-        std::path::Path::new(&p).parent().map(|d| d.join("pitch-editor-models").to_string_lossy().into_owned()).unwrap_or_default()
-    })
+    if let Ok(m) = std::env::var("PE_MODELS") {
+        return m;
+    }
+    let file = std::path::PathBuf::from(PLUGIN_PATH.lock().unwrap().clone());
+    let mut tries: Vec<std::path::PathBuf> = Vec::new();
+    if let Some(d) = file.parent() {
+        tries.push(d.join("pitch-editor-models"));
+    }
+    if let Some(bundle) = file.ancestors().find(|a| a.extension().is_some_and(|e| e.eq_ignore_ascii_case("vst3"))) {
+        if let Some(d) = bundle.parent() {
+            tries.push(d.join("pitch-editor-models"));
+        }
+    }
+    let env = |k: &str| std::env::var_os(k).map(std::path::PathBuf::from);
+    let data = if cfg!(windows) { env("LOCALAPPDATA") } else { env("XDG_DATA_HOME").or_else(|| env("HOME").map(|h| h.join(".local/share"))) };
+    if let Some(d) = data {
+        tries.push(d.join("pitch-editor").join("models"));
+    }
+    tries.iter().find(|d| d.join("rmvpe.ncnn.param").exists()).or(tries.first()).map(|d| d.to_string_lossy().into_owned()).unwrap_or_default()
 }
 
 unsafe extern "C" fn entry_init(path: *const c_char) -> bool {
