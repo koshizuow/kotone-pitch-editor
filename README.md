@@ -67,13 +67,17 @@ window. The build's `libkotone_plugin.so` / `.dll` is the `.clap` file; the pitc
 does). The same file is a VST3 plug-in (clap-wrapper).
 
 ARA 2 (`plugin/src/ara.rs`): in a DAW with ARA the plug-in reads the track's audio itself, with no capture: bound as
-playback renderer it plays the regions the DAW assigns it in place of the track (for now as they are: the editor is
-not yet connected to ARA). The document model is ara2-bridge's (`third_party/`, see its README); the VST3 gets ARA
-through clap-wrapper. REAPER on Linux uses ARA for VST3 only. Checked with Celemony's ARATestHost
-(`tests/hosts/aratesthost.sh`: all twelve test cases) and in REAPER (`tests/hosts/reaper.sh ara`, then
-`tests/hosts/check_ara.py`: two regions, one trimmed and moved, equal to the take sample for sample). Not yet: edits
-in ARA mode (kept per audio modification in the ARA archive), time stretching, starting the host's transport from the
-editor.
+playback renderer it plays the regions the DAW assigns it in place of the track. The window edits an audio
+modification (the whole source as the take): the one of the DAW's selection, else one this instance plays, or chosen
+from the menu in the strip when there are several; its render plays wherever its regions play. The edits are kept in
+the DAW's project through the ARA archive (each modification by the ID the DAW gives it; REAPER's ID is the file as
+the project refers to it, so a moved project is matched by the file's name) and rendered again on loading. The
+document model is ara2-bridge's (`third_party/`, see its README); the VST3 gets ARA through clap-wrapper. REAPER on
+Linux uses ARA for VST3 only. Checked with Celemony's ARATestHost (`tests/hosts/aratesthost.sh`: all twelve test
+cases) and in REAPER (`tests/hosts/reaper.sh ara`: two regions, one trimmed and moved, equal to the take sample for
+sample; `ara_edited`: an edit put in the archive by `ara_archive.py`, rendered as make_state's expected render, the
+project opened where it was saved and moved; `check_ara.py` compares). Not yet: time stretching, starting the host's
+transport from the editor.
 
 `app/` (crate `kotone`): the native window (egui / eframe), look C. `./run.sh TAKE.wav`. Tools 1 pitch,
 2 vibrato, 3 drift, 4 gain, 5 scissors, 6 push (a Gaussian push on the pitch; [ ] its width); X cut (Shift+X at the playhead), J join, R reset, arrows, Ctrl+Z, Space,

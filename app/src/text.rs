@@ -93,6 +93,9 @@ pub struct Text {
     pub transferring: &'static str,
     pub transfer_tip: &'static str,
     pub daw: &'static str,
+    /// ARA: the menu of the audio to edit, and the wait for the DAW's audio
+    pub clip_tip: &'static str,
+    pub waiting: &'static str,
 }
 
 pub static ZH: Text = Text {
@@ -150,6 +153,8 @@ pub static ZH: Text = Text {
     transferring: "擷取中",
     transfer_tip: "打開後在 DAW 播放這一軌，播完再按一次",
     daw: "DAW",
+    clip_tip: "要編輯的音訊（預設跟著 DAW 的選取）",
+    waiting: "等待 DAW 的音訊…",
 };
 
 pub static EN: Text = Text {
@@ -207,6 +212,8 @@ pub static EN: Text = Text {
     transferring: "Transferring",
     transfer_tip: "Turn on, play the track in the DAW, then turn off",
     daw: "DAW",
+    clip_tip: "The audio to edit (follows the DAW's selection unless chosen here)",
+    waiting: "Waiting for the DAW's audio…",
 };
 
 /// `s` with each `{}` replaced by the next of `args`

@@ -141,6 +141,12 @@ impl Inner {
         self.request_callback();
     }
 
+    /// the host told its project changed (ARA edits: kept in the ARA archive, which the host saves with it)
+    pub fn mark_dirty(&self) {
+        self.want_dirty.store(true, Ordering::Relaxed);
+        self.request_callback();
+    }
+
     /// the editor's edits: kept in the document, the host told its project changed
     pub fn edited(&self, project: &str, f0: &[f64]) {
         let mut d = self.doc.lock().unwrap();
@@ -350,6 +356,10 @@ unsafe fn process_block(p: *const clap_plugin, pr: *const clap_process) -> clap_
     }
     if s.inner.renderer.playing_regions.load(Ordering::Relaxed) {
         // ARA: the regions in place of the track (the input is not used), silence while the DAW is stopped
+        s.inner.shared.playing.store(at.is_some(), Ordering::Relaxed);
+        if let Some(a) = at {
+            s.inner.shared.position.store(a as i64, Ordering::Relaxed);
+        }
         if let Some(new) = s.inner.renderer.take_plan() {
             s.plan = Some(new);
         }

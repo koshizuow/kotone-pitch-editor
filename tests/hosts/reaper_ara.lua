@@ -27,6 +27,8 @@ local function step()
   if reaper.time_precise() - t0 < 3 then reaper.defer(step) return end
   reaper.GetSetProjectInfo(0, "RENDER_SRATE", 48000, true)
   reaper.GetSetProjectInfo(0, "RENDER_BOUNDSFLAG", 1, true)
+  -- (an existing file would bring up REAPER's overwrite question, which waits forever)
+  os.remove(dir .. "out/" .. "ara" .. ".wav")
   reaper.GetSetProjectInfo_String(0, "RENDER_FILE", dir .. "out", true); reaper.GetSetProjectInfo_String(0, "RENDER_PATTERN", "ara", true)
   reaper.Main_OnCommand(42230, 0); log("rendered")
   reaper.Main_SaveProjectEx(0, dir .. "out/ara.rpp", 0); reaper.Main_OnCommand(40004, 0)

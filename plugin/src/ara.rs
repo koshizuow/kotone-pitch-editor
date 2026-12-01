@@ -31,6 +31,7 @@ pub const PLUGIN_ID: &str = "kotone.pitch-editor";
 // ---- the model: every document's objects, by reference
 
 struct Source {
+    name: String,
     rate: f64,
     channels: usize,
     len: usize,
@@ -38,8 +39,18 @@ struct Source {
     samples: Option<Arc<Vec<f32>>>,
 }
 
+/// Kotone's edits of a source (the whole source is the take; its regions play stretches of it)
 struct Modification {
     source: u64,
+    /// the DAW's lasting name for it: what the archive is keyed by
+    persistent: String,
+    /// the editor's project (JSON) and the f0 it was made on; empty: not edited
+    project: String,
+    f0: Vec<f64>,
+    /// the edited source (its rate, its length), played in its place; None: the source as it is
+    render: Option<Arc<Vec<f32>>>,
+    /// bumped when the edits come from elsewhere than the editor (an archive restored): an open editor reloads
+    gen: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -117,11 +128,24 @@ fn read_source(host: &HostContentScope<'_, '_>, channels: usize, len: usize) -> 
     Ok(out)
 }
 
+/// What a document's model delegate and its archive share: the keys of its objects, and edits read from an archive
+/// for modifications not made yet (a whole-document restore comes before the DAW makes the objects)
+#[derive(Default)]
+struct DocShared {
+    mine: Vec<u64>,
+    pending: HashMap<String, (String, Vec<f64>)>,
+}
+
 /// One document controller's delegate. The objects live in MODEL; each state here is the object's key.
 pub struct Doc {
     generation: ApiGeneration,
-    /// the keys this document made (removed from MODEL with it)
-    mine: Vec<u64>,
+    shared: Arc<Mutex<DocShared>>,
+}
+
+impl Doc {
+    fn keep(&self, k: u64) {
+        self.shared.lock().unwrap().mine.push(k);
+    }
 }
 
 impl DocumentLifecycle for Doc {
@@ -138,8 +162,9 @@ impl DocumentLifecycle for Doc {
     }
 
     fn destroy_document(&mut self, _d: ()) {
+        let mine = std::mem::take(&mut self.shared.lock().unwrap().mine);
         let mut m = model();
-        for k in self.mine.drain(..) {
+        for k in mine {
             m.sources.remove(&k);
             m.mods.remove(&k);
             m.regions.remove(&k);
@@ -168,9 +193,11 @@ impl AudioSources for Doc {
 
     fn create_audio_source(&mut self, context: &CreateContext, p: AudioSourceProperties, _h: &HostContentScope<'_, '_>) -> Result<u64, AraError> {
         let k = key(context)?;
-        let s = Source { rate: p.sample_rate(), channels: p.channel_count().max(1) as usize, len: p.sample_count().max(0) as usize, samples: None };
+        let name = p.name().unwrap_or("").to_string();
+        crate::gui::log(&format!("ara: source {k:#x} {:?} named {name:?}", p.persistent_id()));
+        let s = Source { name, rate: p.sample_rate(), channels: p.channel_count().max(1) as usize, len: p.sample_count().max(0) as usize, samples: None };
         model().sources.insert(k, s);
-        self.mine.push(k);
+        self.keep(k);
         Ok(k)
     }
 
@@ -178,9 +205,11 @@ impl AudioSources for Doc {
         let mut m = model();
         if let Some(s) = m.sources.get_mut(k) {
             let (rate, channels, len) = (p.sample_rate(), p.channel_count().max(1) as usize, p.sample_count().max(0) as usize);
+            s.name = p.name().unwrap_or("").to_string();
             if (rate, channels, len) != (s.rate, s.channels, s.len) {
                 // other audio: read again when the DAW next allows it
-                *s = Source { rate, channels, len, samples: None };
+                let name = std::mem::take(&mut s.name);
+                *s = Source { name, rate, channels, len, samples: None };
             }
         }
         Ok(())
@@ -204,6 +233,7 @@ impl AudioSources for Doc {
         if let Some(s) = model().sources.get_mut(k) {
             s.samples = Some(Arc::new(samples));
         }
+        render_pending();
         changed();
         Ok(())
     }
@@ -216,16 +246,49 @@ impl AudioSources for Doc {
 impl AudioModifications for Doc {
     type AudioModification = u64;
 
-    fn create_audio_modification(&mut self, context: &CreateContext, _p: AudioModificationProperties) -> Result<u64, AraError> {
+    fn create_audio_modification(&mut self, context: &CreateContext, p: AudioModificationProperties) -> Result<u64, AraError> {
         let k = key(context)?;
         let source = context.parent_key().ok_or(AraError::InvalidState("modification without a source"))?;
-        model().mods.insert(k, Modification { source });
-        self.mine.push(k);
+        let persistent = p.persistent_id().to_string();
+        // edits read from an archive before this modification existed
+        let (project, f0) = take_pending(&mut self.shared.lock().unwrap().pending, &persistent).unwrap_or_default();
+        crate::gui::log(&format!("ara: modification {k:#x} {persistent:?} of {source:#x}, edits from an archive: {}", !project.is_empty()));
+        model().mods.insert(k, Modification { source, persistent, project, f0, render: None, gen: 0 });
+        self.keep(k);
+        render_pending();
         Ok(k)
     }
 
-    fn clone_audio_modification(&mut self, context: &CreateContext, _from: &u64, p: AudioModificationProperties) -> Result<u64, AraError> {
-        self.create_audio_modification(context, p)
+    fn clone_audio_modification(&mut self, context: &CreateContext, from: &u64, p: AudioModificationProperties) -> Result<u64, AraError> {
+        let k = self.create_audio_modification(context, p)?;
+        // the copy starts with the same edits
+        let mut m = model();
+        if let Some((project, f0, render)) = m.mods.get(from).map(|f| (f.project.clone(), f.f0.clone(), f.render.clone())) {
+            if let Some(c) = m.mods.get_mut(&k) {
+                (c.project, c.f0, c.render) = (project, f0, render);
+            }
+        }
+        Ok(k)
+    }
+
+    fn update_audio_modification(&mut self, k: &mut u64, p: AudioModificationProperties) -> Result<(), AraError> {
+        // (REAPER makes a modification under the file's name, restores the archive, then gives it the ID the archive
+        // was stored under: edits waiting for that ID are applied now)
+        let id = p.persistent_id().to_string();
+        let waiting = take_pending(&mut self.shared.lock().unwrap().pending, &id);
+        crate::gui::log(&format!("ara: modification {:#x} now {id:?}, edits waiting: {}", *k, waiting.is_some()));
+        if let Some(md) = model().mods.get_mut(k) {
+            md.persistent = id;
+            if let Some((project, f0)) = waiting {
+                (md.project, md.f0, md.render) = (project, f0, None);
+                md.gen += 1;
+            } else {
+                return Ok(());
+            }
+        }
+        render_pending();
+        changed();
+        Ok(())
     }
 
     fn destroy_audio_modification(&mut self, k: u64) {
@@ -241,7 +304,7 @@ impl PlaybackRegions for Doc {
         let modification = context.parent_key().ok_or(AraError::InvalidState("region without a modification"))?;
         let r = region_of(&p, context.generation(), modification)?;
         model().regions.insert(k, r);
-        self.mine.push(k);
+        self.keep(k);
         Ok(k)
     }
 
@@ -258,28 +321,242 @@ impl PlaybackRegions for Doc {
     }
 }
 
-/// The archive: only a header for now (ARA wants something written); the edits will be kept here per modification
-struct Nothing;
+/// The archive: each modification of the document by its persistent ID, with its project and f0 (empty: not edited).
+/// Little-endian: "KAR2", u32 count, then for each: u32 n + n bytes of ID, u64 n + n bytes of JSON, u64 n + n f64.
+struct Archive {
+    shared: Arc<Mutex<DocShared>>,
+}
 
-const ARCHIVE: &[u8] = b"kotone-ara 1\n";
+const MAGIC: &[u8; 4] = b"KAR2";
 
-impl Persistence for Nothing {
-    fn restore_document(&mut self, _bytes: &[u8]) -> Result<(), AraError> {
-        Ok(())
+fn write_archive(entries: &[(String, String, Vec<f64>)]) -> Vec<u8> {
+    let mut b = Vec::new();
+    b.extend_from_slice(MAGIC);
+    b.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+    for (id, project, f0) in entries {
+        b.extend_from_slice(&(id.len() as u32).to_le_bytes());
+        b.extend_from_slice(id.as_bytes());
+        b.extend_from_slice(&(project.len() as u64).to_le_bytes());
+        b.extend_from_slice(project.as_bytes());
+        b.extend_from_slice(&(f0.len() as u64).to_le_bytes());
+        f0.iter().for_each(|v| b.extend_from_slice(&v.to_le_bytes()));
     }
-    fn store_document(&mut self) -> Result<Vec<u8>, AraError> {
-        Ok(ARCHIVE.to_vec())
+    b
+}
+
+/// The last part of an ID that is a file's path. REAPER's IDs are the file as the project refers to it: the whole path,
+/// or only the name when the file is beside the project, so they change when a project is moved (found 2026-12-01);
+/// an archive's ID that matches nothing exactly is matched by the file's name when only one has it.
+fn file_part(id: &str) -> &str {
+    id.rsplit(['/', '\\']).next().unwrap_or(id)
+}
+
+/// the one of `ours` (key, ID) that `id` names: the same ID, else the only one with the same file name
+fn matching(ours: &[(u64, &str)], id: &str) -> Option<u64> {
+    if let Some(k) = ours.iter().find(|o| o.1 == id) {
+        return Some(k.0);
+    }
+    let same: Vec<u64> = ours.iter().filter(|o| file_part(o.1) == file_part(id)).map(|o| o.0).collect();
+    (same.len() == 1).then(|| same[0])
+}
+
+/// edits waiting for `id` (by the same rule), taken
+fn take_pending(pending: &mut HashMap<String, (String, Vec<f64>)>, id: &str) -> Option<(String, Vec<f64>)> {
+    if let Some(e) = pending.remove(id) {
+        return Some(e);
+    }
+    let same: Vec<String> = pending.keys().filter(|k| file_part(k) == file_part(id)).cloned().collect();
+    if same.len() == 1 { pending.remove(&same[0]) } else { None }
+}
+
+fn read_archive(b: &[u8]) -> Option<Vec<(String, String, Vec<f64>)>> {
+    let mut at = 0usize;
+    let mut take = |n: usize| -> Option<&[u8]> {
+        let s = b.get(at..at.checked_add(n)?)?;
+        at += n;
+        Some(s)
+    };
+    if take(4)? != MAGIC {
+        return None;
+    }
+    let count = u32::from_le_bytes(take(4)?.try_into().ok()?) as usize;
+    let mut out = Vec::new();
+    for _ in 0..count {
+        let n = u32::from_le_bytes(take(4)?.try_into().ok()?) as usize;
+        let id = String::from_utf8(take(n)?.to_vec()).ok()?;
+        let n = u64::from_le_bytes(take(8)?.try_into().ok()?) as usize;
+        let project = String::from_utf8(take(n)?.to_vec()).ok()?;
+        let n = u64::from_le_bytes(take(8)?.try_into().ok()?) as usize;
+        let f0 = take(n.checked_mul(8)?)?.chunks_exact(8).map(|c| f64::from_le_bytes(c.try_into().unwrap())).collect();
+        out.push((id, project, f0));
+    }
+    Some(out)
+}
+
+impl Archive {
+    /// this document's modifications
+    fn store(&self) -> Vec<u8> {
+        let mine = self.shared.lock().unwrap().mine.clone();
+        let m = model();
+        let entries: Vec<_> = mine.iter().filter_map(|k| m.mods.get(k)).map(|md| (md.persistent.clone(), md.project.clone(), md.f0.clone())).collect();
+        crate::gui::log(&format!("ara: store of {} modification(s)", entries.len()));
+        write_archive(&entries)
+    }
+
+    /// edits from an archive, each to the modification with the (mapped) ID, or kept for when it is made
+    fn restore(&self, bytes: &[u8], map: Option<&[ara2_bridge_core::RestoreMapping]>) -> Result<(), AraError> {
+        // (an empty archive or an older header: nothing edited)
+        let Some(entries) = read_archive(bytes) else {
+            crate::gui::log(&format!("ara: restore of {} bytes, not an archive of edits", bytes.len()));
+            return Ok(());
+        };
+        crate::gui::log(&format!("ara: restore of {} modification(s), mapped {}", entries.len(), map.is_some()));
+        let mut sh = self.shared.lock().unwrap();
+        let mut m = model();
+        for (id, project, f0) in entries {
+            crate::gui::log(&format!("ara: archived {id:?}"));
+            let id = match map {
+                Some(map) => match map.iter().find(|x| x.archive_id() == id) {
+                    Some(x) => x.current_id().to_string(),
+                    None => continue,
+                },
+                None => id,
+            };
+            let ours: Vec<(u64, &str)> = sh.mine.iter().filter_map(|k| m.mods.get(k).map(|md| (*k, md.persistent.as_str()))).collect();
+            let found = matching(&ours, &id);
+            match found.and_then(|k| m.mods.get_mut(&k)) {
+                Some(md) => {
+                    (md.project, md.f0, md.render) = (project, f0, None);
+                    md.gen += 1;
+                }
+                None => {
+                    sh.pending.insert(id, (project, f0));
+                }
+            }
+        }
+        drop((sh, m));
+        render_pending();
+        changed();
+        Ok(())
     }
 }
 
-/// some of the document (copy and paste between documents, a track exported): the same
-impl PartialPersistence for Nothing {
-    fn restore_objects(&mut self, _f: &FilterSelection<RestoreFilter>, _bytes: &[u8]) -> Result<(), AraError> {
-        Ok(())
+impl Persistence for Archive {
+    fn restore_document(&mut self, bytes: &[u8]) -> Result<(), AraError> {
+        self.restore(bytes, None)
+    }
+    fn store_document(&mut self) -> Result<Vec<u8>, AraError> {
+        Ok(self.store())
+    }
+}
+
+/// some of the document (copy and paste, a track exported): stored whole, restored by the DAW's ID mapping
+impl PartialPersistence for Archive {
+    fn restore_objects(&mut self, f: &FilterSelection<RestoreFilter>, bytes: &[u8]) -> Result<(), AraError> {
+        self.restore(bytes, f.as_selected().map(|x| x.audio_modifications()))
     }
     fn store_objects(&mut self, _f: &FilterSelection<StoreFilter>) -> Result<Vec<u8>, AraError> {
-        Ok(ARCHIVE.to_vec())
+        Ok(self.store())
     }
+}
+
+/// every modification with edits but no render, whose source has been read, rendered now (on the main thread, before
+/// the DAW plays: as after loading a project in capture mode)
+fn render_pending() {
+    let work: Vec<(u64, Arc<Vec<f32>>, u32, Vec<f64>, String)> = {
+        let m = model();
+        m.mods
+            .iter()
+            .filter(|(_, md)| !md.project.is_empty() && md.render.is_none())
+            .filter_map(|(k, md)| {
+                let s = m.sources.get(&md.source)?;
+                Some((*k, s.samples.clone()?, s.rate.round() as u32, md.f0.clone(), md.project.clone()))
+            })
+            .collect()
+    };
+    for (k, x, rate, f0, project) in work {
+        let t = std::time::Instant::now();
+        let out = if f0.is_empty() { None } else { kotone::render_project(&x, rate, &f0, &project) };
+        crate::gui::log(&format!("ara: rendered {k:#x} in {:?}: {}", t.elapsed(), out.is_some()));
+        if let Some(md) = model().mods.get_mut(&k) {
+            if md.project == project {
+                md.render = Some(Arc::new(out.unwrap_or_else(|| x.to_vec())));
+            }
+        }
+    }
+}
+
+// ---- what the editor uses
+
+/// The modifications the editor can open: (key, a name for the menu)
+pub fn editable() -> Vec<(u64, String)> {
+    let m = model();
+    let mut v: Vec<(u64, String)> = m
+        .mods
+        .iter()
+        .map(|(k, md)| {
+            let n = m.sources.get(&md.source).map(|s| s.name.clone()).filter(|n| !n.is_empty()).unwrap_or_else(|| format!("{k:x}"));
+            (*k, n)
+        })
+        .collect();
+    v.sort_by(|a, b| a.1.cmp(&b.1).then(a.0.cmp(&b.0)));
+    v
+}
+
+/// What the editor opens on: the source's samples and rate, the edits so far, and their generation
+pub struct Take {
+    pub samples: Arc<Vec<f32>>,
+    pub rate: u32,
+    pub f0: Vec<f64>,
+    pub project: String,
+    pub gen: u64,
+    pub name: String,
+}
+
+/// the take of a modification, once its source has been read
+pub fn take(k: u64) -> Option<Take> {
+    let m = model();
+    let md = m.mods.get(&k)?;
+    let s = m.sources.get(&md.source)?;
+    Some(Take { samples: s.samples.clone()?, rate: s.rate.round() as u32, f0: md.f0.clone(), project: md.project.clone(), gen: md.gen, name: s.name.clone() })
+}
+
+/// the generation of a modification's edits (None: gone)
+pub fn generation(k: u64) -> Option<u64> {
+    model().mods.get(&k).map(|md| md.gen)
+}
+
+/// the editor's edits, kept for the archive
+pub fn edited(k: u64, project: &str, f0: &[f64]) {
+    if let Some(md) = model().mods.get_mut(&k) {
+        md.project = project.to_string();
+        if md.f0.len() != f0.len() {
+            md.f0 = f0.to_vec();
+        }
+    }
+}
+
+/// the editor's render, played from now on wherever the modification's regions play
+pub fn set_render(k: u64, render: Arc<Vec<f32>>) {
+    if let Some(md) = model().mods.get_mut(&k) {
+        md.render = Some(render);
+    }
+    changed();
+}
+
+/// where in a modification's source the song is at `song` seconds (through the first region of it playing there)
+pub fn source_time(k: u64, song: f64) -> Option<f64> {
+    let m = model();
+    m.regions
+        .values()
+        .filter(|r| r.modification == k && song >= r.start_play && song < r.start_play + r.dur_play)
+        .map(|r| r.start_mod + (song - r.start_play) * if r.dur_play > 0.0 { r.dur_mod / r.dur_play } else { 1.0 })
+        .next()
+}
+
+/// the modification of a region
+fn modification_of(region: u64) -> Option<u64> {
+    model().regions.get(&region).map(|r| r.modification)
 }
 
 // ---- the factory, published from the CLAP entry
@@ -301,7 +578,10 @@ fn published() -> Option<&'static Published> {
                 // (ARA wants a web page; the real one is decided at release)
                 .display("Kotone", "Kotone", "https://kotone.invalid", env!("CARGO_PKG_VERSION"))
                 .generations(ApiGeneration::V2Final, ApiGeneration::V23Final)
-                .document_controller(|| PluginBuilder::new(Doc { generation: ApiGeneration::V2Final, mine: Vec::new() }).partial_persistence(Nothing).build())
+                .document_controller(|| {
+                    let shared = Arc::new(Mutex::new(DocShared::default()));
+                    PluginBuilder::new(Doc { generation: ApiGeneration::V2Final, shared: shared.clone() }).partial_persistence(Archive { shared }).build()
+                })
                 .build();
             let factory: &'static Factory = match built {
                 Ok(f) => Box::leak(Box::new(f)),
@@ -377,6 +657,11 @@ impl Plan {
 pub struct Renderer {
     /// bound to a document as playback renderer: the track is replaced by the regions
     pub playing_regions: AtomicBool,
+    /// bound to a document at all (any role): the editor works on its modifications, not on a capture
+    pub bound: AtomicBool,
+    /// the regions the DAW last selected (editor view), and those it gave the editor renderer
+    selected: Mutex<Vec<u64>>,
+    editor_regions: Mutex<Vec<u64>>,
     assigned: Mutex<Vec<u64>>,
     rate: AtomicU64,
     /// the newest plan for the audio thread, and every plan handed over until the audio thread let go of it
@@ -394,6 +679,9 @@ impl Renderer {
     pub fn new() -> Arc<Renderer> {
         let r = Arc::new(Renderer {
             playing_regions: AtomicBool::new(false),
+            bound: AtomicBool::new(false),
+            selected: Mutex::new(Vec::new()),
+            editor_regions: Mutex::new(Vec::new()),
             assigned: Mutex::new(Vec::new()),
             rate: AtomicU64::new(0f64.to_bits()),
             slot: Mutex::new(None),
@@ -420,7 +708,7 @@ impl Renderer {
                 let Some(r) = m.regions.get(&k) else { continue };
                 let Some(md) = m.mods.get(&r.modification) else { continue };
                 let Some(src) = m.sources.get(&md.source) else { continue };
-                let Some(samples) = src.samples.clone() else { continue };
+                let Some(samples) = md.render.clone().or_else(|| src.samples.clone()) else { continue };
                 let lo = (r.start_play * rate).round() as i64;
                 let hi = ((r.start_play + r.dur_play) * rate).round() as i64;
                 let speed = if r.dur_play > 0.0 { r.dur_mod / r.dur_play } else { 1.0 };
@@ -469,7 +757,15 @@ impl Renderer {
         let p: *const ARAPlugInExtensionInstance = &*inst;
         *self.instance.lock().unwrap() = Some(inst);
         self.playing_regions.store(has(CompanionRoles::PLAYBACK_RENDERER), Ordering::Relaxed);
+        self.bound.store(true, Ordering::Relaxed);
         p
+    }
+
+    /// the modification the editor should show when the user chose none: the selected region's, else one of the
+    /// regions this instance renders, else the first there is
+    pub fn suggested(&self) -> Option<u64> {
+        let from = |v: &Mutex<Vec<u64>>| v.lock().unwrap().iter().find_map(|r| modification_of(*r));
+        from(&self.selected).or_else(|| from(&self.editor_regions)).or_else(|| from(&self.assigned)).or_else(|| editable().first().map(|e| e.0))
     }
 }
 
@@ -512,9 +808,26 @@ unsafe extern "C" fn remove_region(r: ARAPlaybackRendererRef, region: ARAPlaybac
     }
 }
 
-unsafe extern "C" fn editor_region(_r: ARAEditorRendererRef, _region: ARAPlaybackRegionRef) {}
+unsafe extern "C" fn editor_add(r: ARAEditorRendererRef, region: ARAPlaybackRegionRef) {
+    if let Some(r) = renderer(r.cast()) {
+        r.editor_regions.lock().unwrap().push(region as usize as u64);
+    }
+}
+unsafe extern "C" fn editor_remove(r: ARAEditorRendererRef, region: ARAPlaybackRegionRef) {
+    if let Some(r) = renderer(r.cast()) {
+        r.editor_regions.lock().unwrap().retain(|k| *k != region as usize as u64);
+    }
+}
 unsafe extern "C" fn editor_sequence(_r: ARAEditorRendererRef, _s: ARARegionSequenceRef) {}
-unsafe extern "C" fn view_selection(_v: ARAEditorViewRef, _s: *const ARAViewSelection) {}
+unsafe extern "C" fn view_selection(v: ARAEditorViewRef, s: *const ARAViewSelection) {
+    let (Some(r), Some(s)) = (renderer(v.cast()), s.as_ref()) else { return };
+    let regions = if s.playbackRegionRefs.is_null() { &[][..] } else { std::slice::from_raw_parts(s.playbackRegionRefs, s.playbackRegionRefsCount) };
+    let v: Vec<u64> = regions.iter().map(|x| *x as usize as u64).collect();
+    crate::gui::log(&format!("ara: selection of {} region(s)", v.len()));
+    if !v.is_empty() {
+        *r.selected.lock().unwrap() = v;
+    }
+}
 unsafe extern "C" fn view_hide(_v: ARAEditorViewRef, _n: ARASize, _s: *const ARARegionSequenceRef) {}
 
 struct Iface<T>(T);
@@ -529,8 +842,8 @@ static PLAYBACK: Iface<ARAPlaybackRendererInterface> = Iface(ARAPlaybackRenderer
 
 static EDITOR_RENDERER: Iface<ARAEditorRendererInterface> = Iface(ARAEditorRendererInterface {
     structSize: std::mem::size_of::<ARAEditorRendererInterface>(),
-    addPlaybackRegion: Some(editor_region),
-    removePlaybackRegion: Some(editor_region),
+    addPlaybackRegion: Some(editor_add),
+    removePlaybackRegion: Some(editor_remove),
     addRegionSequence: Some(editor_sequence),
     removeRegionSequence: Some(editor_sequence),
 });
@@ -544,6 +857,31 @@ static EDITOR_VIEW: Iface<ARAEditorViewInterface> = Iface(ARAEditorViewInterface
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_archive_written_and_read_again() {
+        let e = vec![("id-1".to_string(), "{\"notes\":[]}".to_string(), vec![0.0, 220.5]), ("二".to_string(), String::new(), vec![])];
+        let b = write_archive(&e);
+        assert_eq!(read_archive(&b), Some(e));
+        for n in 0..b.len() {
+            assert_eq!(read_archive(&b[..n]), None, "cut at {n}");
+        }
+        assert_eq!(read_archive(b"kotone-ara 1\n"), None);
+    }
+
+    #[test]
+    fn archived_ids_matched_by_the_file_when_the_project_moved() {
+        let ours = [(1, "/a/b/take.wav"), (2, "/a/b/other.wav"), (3, "x/dup.wav"), (4, "y/dup.wav")];
+        assert_eq!(matching(&ours, "/a/b/take.wav"), Some(1));
+        assert_eq!(matching(&ours, "take.wav"), Some(1));
+        assert_eq!(matching(&ours, "C:\\songs\\other.wav"), Some(2));
+        assert_eq!(matching(&ours, "dup.wav"), None, "two with that name: neither");
+        assert_eq!(matching(&ours, "none.wav"), None);
+        let mut p: HashMap<String, (String, Vec<f64>)> = HashMap::new();
+        p.insert("/old/place/take.wav".into(), ("{}".into(), vec![1.0]));
+        assert_eq!(take_pending(&mut p, "take.wav").map(|e| e.1), Some(vec![1.0]));
+        assert!(p.is_empty());
+    }
 
     #[test]
     fn a_plan_plays_its_regions_in_place() {

@@ -1,7 +1,9 @@
 //! The plug-in's window: the editor (the same as the standalone one) inside the host's window, through baseview and
 //! egui. Above it a strip with the Capture button. The editor works on the captured take; while nothing is captured
 //! the strip says how to capture. Playback is the host's: the editor's render plays over the take's stretch when the
-//! host plays, the playhead follows the host, auditioning sounds through the plug-in's output.
+//! host plays, the playhead follows the host, auditioning sounds through the plug-in's output. Bound to an ARA
+//! document, the editor works on an audio modification instead (the whole source as the take; the one of the DAW's
+//! selection, or chosen from a menu in the strip) and its render plays wherever the modification's regions play.
 use crate::clap::{gui_of, HostPtr, Inner};
 use baseview::dpi::PhysicalSize;
 use clap_sys::ext::gui::*;
@@ -95,6 +97,36 @@ impl Output for HostOutput {
     }
 }
 
+/// the editor's sound in ARA: the render becomes the modification's, the playhead is the song's place in its source
+struct AraOutput {
+    inner: Arc<Inner>,
+    modification: u64,
+}
+
+impl Output for AraOutput {
+    fn play(&self, buf: Arc<Vec<f32>>, _rate: u32, _from: f64) {
+        self.swap(buf);
+    }
+    fn swap(&self, buf: Arc<Vec<f32>>) {
+        crate::ara::set_render(self.modification, buf);
+    }
+    fn stop(&self) {}
+    fn state(&self) -> (bool, f64) {
+        let s = &self.inner.shared;
+        let song = s.position.load(Ordering::Relaxed).max(0) as f64 / self.inner.rate().max(1.0);
+        match crate::ara::source_time(self.modification, song) {
+            Some(t) if s.playing.load(Ordering::Relaxed) => (true, t),
+            _ => (false, 0.0),
+        }
+    }
+    fn cue(&self, midi: f64) {
+        *self.inner.shared.cue.lock().unwrap() = Some(Arc::new(kotone::tone(midi, self.inner.rate())));
+    }
+    fn describe(&self) -> String {
+        kotone::settings().lang.text().daw.into()
+    }
+}
+
 /// the editor on the window's thread; it is made there (in `ui`) and stays there
 struct NotSent(App);
 // Safety: the App is created, used and dropped on the window's thread only; the Editor is moved to that thread
@@ -113,6 +145,9 @@ struct Editor {
     /// the host's scale and whether a change of it waits for this zoom (see Gui)
     scale: Arc<AtomicU64>,
     pending: Arc<AtomicBool>,
+    /// ARA: the modification open (and its edits' generation then), and the one the user chose in the strip
+    ara_open: Option<(u64, u64)>,
+    ara_chosen: Option<u64>,
 }
 
 impl Editor {
@@ -130,6 +165,37 @@ impl Editor {
         let (out, hook) = (self.inner.clone(), self.inner.clone());
         let on_change: OnChange = Box::new(move |p: &str, f0: &[f64]| hook.edited(p, f0));
         let open_output = Box::new(move || Ok(Box::new(HostOutput { inner: out.clone(), at }) as Box<dyn Output>));
+        self.app = Some(NotSent(App::new(ctx, source, self.inner.models.clone(), open_output, Some(on_change))));
+    }
+
+    /// ARA: the editor on the chosen (else the suggested) modification, made again when that changes or its edits
+    /// came from elsewhere; none while its source is not read yet
+    fn follow_ara(&mut self, ctx: &egui::Context) {
+        let want = self.ara_chosen.filter(|k| crate::ara::generation(*k).is_some()).or_else(|| self.inner.renderer.suggested());
+        let Some(k) = want else {
+            self.app = None;
+            self.ara_open = None;
+            return;
+        };
+        let gen = crate::ara::generation(k).unwrap_or(0);
+        if self.ara_open == Some((k, gen)) && self.app.is_some() {
+            return;
+        }
+        let Some(take) = crate::ara::take(k) else {
+            self.app = None;
+            return;
+        };
+        log(&format!("ara: editor on {k:#x} gen {gen}"));
+        self.ara_open = Some((k, gen));
+        let x = take.samples.iter().map(|v| *v as f64).collect::<Vec<f64>>();
+        let name = if take.name.is_empty() { "ARA".to_string() } else { take.name.clone() };
+        let source = Source::Audio { name, x, rate: take.rate, f0: (!take.f0.is_empty()).then_some(take.f0), project: (!take.project.is_empty()).then_some(take.project) };
+        let (out, hook) = (self.inner.clone(), self.inner.clone());
+        let on_change: OnChange = Box::new(move |p: &str, f0: &[f64]| {
+            crate::ara::edited(k, p, f0);
+            hook.mark_dirty();
+        });
+        let open_output = Box::new(move || Ok(Box::new(AraOutput { inner: out.clone(), modification: k }) as Box<dyn Output>));
         self.app = Some(NotSent(App::new(ctx, source, self.inner.models.clone(), open_output, Some(on_change))));
     }
 }
@@ -209,13 +275,20 @@ impl egui_baseview::App for Editor {
                 }
             }
         }
-        if self.gen == u64::MAX {
+        if self.frames == 1 {
             log(&format!("first frame {:?}", ctx.content_rect()));
         }
-        let g = self.inner.take_gen.load(Ordering::Relaxed);
-        if g != self.gen || (self.app.is_none() && self.gen == u64::MAX) {
-            self.gen = g;
-            self.open(&ctx);
+        let ara = self.inner.renderer.bound.load(Ordering::Relaxed);
+        if ara {
+            if self.frames % 15 == 1 {
+                self.follow_ara(&ctx);
+            }
+        } else {
+            let g = self.inner.take_gen.load(Ordering::Relaxed);
+            if g != self.gen || (self.app.is_none() && self.gen == u64::MAX) {
+                self.gen = g;
+                self.open(&ctx);
+            }
         }
         let armed = self.inner.shared.armed.load(Ordering::Relaxed);
         // the words: the editor's language (its settings, else the system's; read again now and then, so a change made
@@ -226,9 +299,29 @@ impl egui_baseview::App for Editor {
         let t = self.lang.text();
         egui::Panel::top("capture").exact_size(34.0).show(ui, |ui| {
             ui.horizontal_centered(|ui| {
-                let label = if armed { format!("● {}", t.transferring) } else { format!("○ {}", t.transfer) };
-                if ui.selectable_label(armed, label).on_hover_text(t.transfer_tip).clicked() {
-                    self.inner.capture_from_editor(!armed);
+                if ara {
+                    // the audio to edit, when there is more than one (the editor follows the DAW's selection otherwise)
+                    let list = crate::ara::editable();
+                    let open = self.ara_open.map(|o| o.0);
+                    if list.len() > 1 {
+                        let current = list.iter().find(|e| Some(e.0) == open).map(|e| e.1.clone()).unwrap_or_default();
+                        egui::ComboBox::from_id_salt("clip").selected_text(current).show_ui(ui, |ui| {
+                            for (k, name) in &list {
+                                if ui.selectable_label(Some(*k) == open, name).clicked() {
+                                    self.ara_chosen = Some(*k);
+                                    self.frames = 0;
+                                }
+                            }
+                        }).response.on_hover_text(t.clip_tip);
+                    }
+                    if self.app.is_none() {
+                        ui.label(t.waiting);
+                    }
+                } else {
+                    let label = if armed { format!("● {}", t.transferring) } else { format!("○ {}", t.transfer) };
+                    if ui.selectable_label(armed, label).on_hover_text(t.transfer_tip).clicked() {
+                        self.inner.capture_from_editor(!armed);
+                    }
                 }
             });
         });
@@ -375,7 +468,7 @@ unsafe extern "C" fn set_parent(p: *const clap_plugin, window: *const clap_windo
     // (zoomed by the host's scale from the start, the system's scale taken as 1: corrected on the first frame if not)
     let settings = egui_baseview::EguiWindowSettings::new().with_title("Kotone").with_size(PhysicalSize::new(pw, ph)).with_resizable(true).with_parent(&parent).with_zoom_factor(g.scale() as f32);
     let host = baseview::host::Host::new().with_main_thread(Caller(inner.host));
-    let editor = Editor { frames: 0, lang: kotone::settings().lang, inner, app: None, gen: u64::MAX, ctx: None, scale: g.scale.clone(), pending: g.pending.clone() };
+    let editor = Editor { frames: 0, lang: kotone::settings().lang, inner, app: None, gen: u64::MAX, ctx: None, scale: g.scale.clone(), pending: g.pending.clone(), ara_open: None, ara_chosen: None };
     let r = egui_baseview::EguiWindow::create_with_host(settings, editor, Some(host));
     log(&format!("set_parent {raw:?} size {pw}x{ph} scale {}: {:?}", g.scale(), r.as_ref().map(|w| w.size())));
     match r {
