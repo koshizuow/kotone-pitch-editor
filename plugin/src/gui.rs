@@ -91,7 +91,7 @@ impl Output for HostOutput {
         *self.inner.shared.cue.lock().unwrap() = Some(Arc::new(kotone::tone(midi, self.inner.rate())));
     }
     fn describe(&self) -> String {
-        "DAW（用 DAW 的播放鍵）".into()
+        kotone::settings().1.text().daw.into()
     }
 }
 
@@ -109,6 +109,7 @@ struct Editor {
     app: Option<NotSent>,
     gen: u64,
     ctx: Option<egui::Context>,
+    lang: kotone::text::Lang,
     /// the host's scale and whether a change of it waits for this zoom (see Gui)
     scale: Arc<AtomicU64>,
     pending: Arc<AtomicBool>,
@@ -202,19 +203,18 @@ impl egui_baseview::App for Editor {
             self.open(&ctx);
         }
         let armed = self.inner.shared.armed.load(Ordering::Relaxed);
+        // the words: the editor's language (its settings, else the system's; read again now and then, so a change made
+        // in the standalone window comes over)
+        if self.frames % 60 == 1 {
+            self.lang = kotone::settings().1;
+        }
+        let t = self.lang.text();
         egui::Panel::top("capture").exact_size(34.0).show(ui, |ui| {
             ui.horizontal_centered(|ui| {
-                if ui.selectable_label(armed, if armed { "● 擷取中" } else { "○ 擷取" }).clicked() {
+                let label = if armed { format!("● {}", t.transferring) } else { format!("○ {}", t.transfer) };
+                if ui.selectable_label(armed, label).on_hover_text(t.transfer_tip).clicked() {
                     self.inner.capture_from_editor(!armed);
                 }
-                let note = if armed {
-                    "在 DAW 播放要修的段落，播完再按一次「擷取」"
-                } else if self.app.is_none() {
-                    "還沒有擷取：按「擷取」，再在 DAW 播放這一軌"
-                } else {
-                    "修改後在 DAW 播放，聽到的就是修正後的聲音"
-                };
-                ui.label(egui::RichText::new(note).weak());
             });
         });
         match &mut self.app {
@@ -360,7 +360,7 @@ unsafe extern "C" fn set_parent(p: *const clap_plugin, window: *const clap_windo
     // (zoomed by the host's scale from the start, the system's scale taken as 1: corrected on the first frame if not)
     let settings = egui_baseview::EguiWindowSettings::new().with_title("Kotone").with_size(PhysicalSize::new(pw, ph)).with_resizable(true).with_parent(&parent).with_zoom_factor(g.scale() as f32);
     let host = baseview::host::Host::new().with_main_thread(Caller(inner.host));
-    let editor = Editor { frames: 0, inner, app: None, gen: u64::MAX, ctx: None, scale: g.scale.clone(), pending: g.pending.clone() };
+    let editor = Editor { frames: 0, lang: kotone::settings().1, inner, app: None, gen: u64::MAX, ctx: None, scale: g.scale.clone(), pending: g.pending.clone() };
     let r = egui_baseview::EguiWindow::create_with_host(settings, editor, Some(host));
     log(&format!("set_parent {raw:?} size {pw}x{ph} scale {}: {:?}", g.scale(), r.as_ref().map(|w| w.size())));
     match r {

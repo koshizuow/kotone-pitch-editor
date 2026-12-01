@@ -9,6 +9,9 @@
 //! curve; [ and ] its width; Delete removes the selected one). Look: direction C (near black, the notes as contours).
 #[cfg(feature = "standalone")]
 pub mod audio;
+pub mod text;
+
+use text::{fill, Lang, Text};
 
 use egui::{Color32, Key, Pos2, Rect, Sense, Stroke, Vec2};
 use std::sync::Arc;
@@ -94,7 +97,8 @@ const SEL: Color32 = Color32::from_rgb(0xff, 0xf2, 0x75);
 const RULER: f32 = 22.0;
 const KEYS: f32 = 46.0;
 
-const TOOLS: [(Tool, &str); 6] = [(Tool::Pitch, "1 音高"), (Tool::Vibrato, "2 顫音"), (Tool::Drift, "3 漂移"), (Tool::Gain, "4 音量"), (Tool::Scissors, "5 切分"), (Tool::Push, "6 推拉")];
+/// the tools in their keys' order (their names in text.rs)
+const TOOLS: [Tool; 6] = [Tool::Pitch, Tool::Vibrato, Tool::Drift, Tool::Gain, Tool::Scissors, Tool::Push];
 
 #[derive(Clone, Copy, PartialEq)]
 enum Tool {
@@ -186,6 +190,8 @@ pub struct App {
     scale: Option<Scale>,
     /// middle C named C3 (Yamaha, Cubase) instead of C4; kept in the settings
     middle_c3: bool,
+    /// the words' language (the settings, else the system's)
+    lang: Lang,
     listen_take: bool,
     // the view: seconds at the left edge, px per second, MIDI at the top, px per semitone
     t0: f64,
@@ -270,6 +276,20 @@ fn app_dir(cache: bool) -> std::path::PathBuf {
 fn note_name(m: i64, c3: bool) -> String {
     const NAMES: [&str; 12] = ["C", "C♯", "D", "D♯", "E", "F", "F♯", "G", "G♯", "A", "A♯", "B"];
     format!("{}{}", NAMES[m.rem_euclid(12) as usize], m.div_euclid(12) - if c3 { 2 } else { 1 })
+}
+
+/// the settings kept between runs: middle C as C3, and the language (the system's when not chosen)
+pub fn settings() -> (bool, Lang) {
+    let v = std::fs::read_to_string(settings_file()).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()).unwrap_or_default();
+    (v["middle_c"].as_str() == Some("C3"), v["lang"].as_str().and_then(Lang::from_code).unwrap_or_else(Lang::system))
+}
+
+fn save_settings(c3: bool, lang: Lang) {
+    let f = settings_file();
+    if let Some(d) = f.parent() {
+        let _ = std::fs::create_dir_all(d);
+    }
+    let _ = std::fs::write(&f, format!("{{\"middle_c\":\"{}\",\"lang\":\"{}\"}}\n", if c3 { "C3" } else { "C4" }, lang.code()));
 }
 
 /// the settings kept between runs (not the project's): where they are written, unless PE_SETTINGS says
@@ -397,7 +417,8 @@ impl App {
             tool: Tool::Pitch,
             snap: true,
             scale: None,
-            middle_c3: std::fs::read_to_string(settings_file()).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()).and_then(|v| v["middle_c"].as_str().map(|c| c == "C3")).unwrap_or(false),
+            middle_c3: settings().0,
+            lang: settings().1,
             listen_take: false,
             t0: 0.0,
             pps: 160.0,
@@ -421,7 +442,7 @@ impl App {
             take32: Default::default(),
             rend32: Default::default(),
             drag: None,
-            status: "分析中…".into(),
+            status: settings().1.text().analyzing.into(),
             shot: std::env::var("PE_SHOT").ok().map(|p| (p, 0)),
         }
     }
@@ -432,7 +453,7 @@ impl App {
         if let Some(r) = &mut self.renderer {
             r.gen += 1;
             let _ = r.tx.send((r.gen, self.notes.clone(), self.bumps.clone()));
-            self.status = "渲染中…（播放用上一次的結果）".into();
+            self.status = self.t().processing.into();
         }
     }
 
@@ -455,7 +476,9 @@ impl App {
             }
             self.rend32 = std::sync::Arc::new(f32s);
             if gen == r.gen {
-                self.status = format!("渲染完成（重算 {redone} 段，{ms:.0} ms）");
+                // done: nothing to say (how many stretches and how long: the log's, not the user's)
+                let _ = (redone, ms);
+                self.status.clear();
             }
             // playing on, with the new render from the same place
             if let (Some(_), Some(p), false) = (&self.play, &self.player, self.listen_take) {
@@ -501,9 +524,9 @@ impl App {
         match std::fs::write(self.project_file(), project_json(&self.notes, &self.bumps, self.scale)) {
             Ok(()) => {
                 self.dirty = false;
-                self.status = "已存檔".into();
+                self.status = self.t().saved.into();
             }
-            Err(e) => self.status = format!("存檔失敗：{e}"),
+            Err(e) => self.status = fill(self.t().save_failed, &[&e]),
         }
     }
 
@@ -551,8 +574,8 @@ impl App {
             w.finalize()
         });
         self.status = match res {
-            Ok(()) => format!("已匯出 {out}"),
-            Err(e) => format!("匯出失敗：{e}"),
+            Ok(()) => fill(self.t().exported, &[&out]),
+            Err(e) => fill(self.t().export_failed, &[&e]),
         };
     }
 
@@ -575,11 +598,11 @@ impl App {
         if self.player.is_none() {
             match (self.open_output)() {
                 Ok(p) => {
-                    self.status = format!("輸出：{}", p.describe());
+                    self.status = fill(self.t().output, &[&p.describe()]);
                     self.player = Some(p);
                 }
                 Err(e) => {
-                    self.status = format!("無法播放：{e}");
+                    self.status = fill(self.t().cant_play, &[&e]);
                     return false;
                 }
             }
@@ -747,14 +770,7 @@ impl App {
                 Key::A if mods.command => self.sel = (0..self.notes.len()).collect(),
                 Key::Z if mods.command && mods.shift => self.redo_step(),
                 Key::Y if mods.command => self.redo_step(),
-                Key::Z if mods.command => {
-                    if let Some((n, b)) = self.undo.pop() {
-                        self.redo.push((std::mem::replace(&mut self.notes, n), std::mem::replace(&mut self.bumps, b)));
-                        self.sel.clear();
-                        self.sel_bump = None;
-                        self.render();
-                    }
-                }
+                Key::Z if mods.command => self.undo_step(),
                 Key::R if !self.sel.is_empty() => {
                     let before = self.notes.clone();
                     for i in self.sel.clone() {
@@ -849,6 +865,20 @@ impl App {
         self.top = (hi + lo) / 2.0 + h / self.ppn / 2.0;
     }
 
+    fn undo_step(&mut self) {
+        if let Some((n, b)) = self.undo.pop() {
+            self.redo.push((std::mem::replace(&mut self.notes, n), std::mem::replace(&mut self.bumps, b)));
+            self.sel.clear();
+            self.sel_bump = None;
+            self.render();
+        }
+    }
+
+    /// the words in the chosen language
+    fn t(&self) -> &'static Text {
+        self.lang.text()
+    }
+
     fn redo_step(&mut self) {
         if let Some((n, b)) = self.redo.pop() {
             self.undo.push((std::mem::replace(&mut self.notes, n), std::mem::replace(&mut self.bumps, b)));
@@ -862,30 +892,32 @@ impl App {
         let (resp, p) = ui.allocate_painter(ui.available_size(), Sense::click_and_drag());
         // the right button: the tools, and the view
         resp.context_menu(|ui| {
-            for (tool, label) in TOOLS {
-                if ui.selectable_label(self.tool == tool, label).clicked() {
+            let t = self.t();
+            for (k, tool) in TOOLS.into_iter().enumerate() {
+                if ui.selectable_label(self.tool == tool, t.tools[k]).clicked() {
                     self.tool = tool;
                     ui.close();
                 }
             }
             ui.separator();
-            if ui.button("縮放到選取　Ctrl+0").clicked() {
+            if ui.add(egui::Button::new(t.zoom_selection).shortcut_text("Ctrl+0")).clicked() {
                 let chosen: Vec<usize> = if self.sel.is_empty() { (0..self.notes.len()).collect() } else { self.sel.iter().copied().collect() };
                 self.fit(&chosen);
                 ui.close();
             }
-            if ui.button("縮放到全部　Ctrl+Shift+0").clicked() {
+            if ui.add(egui::Button::new(t.zoom_all).shortcut_text("Ctrl+Shift+0")).clicked() {
                 self.fit(&(0..self.notes.len()).collect::<Vec<_>>());
                 ui.close();
             }
             ui.separator();
-            if ui.selectable_label(self.middle_c3, "中央 C 標成 C3").clicked() {
+            if ui.selectable_label(self.middle_c3, t.middle_c3).clicked() {
                 self.middle_c3 = !self.middle_c3;
-                let f = settings_file();
-                if let Some(d) = f.parent() {
-                    let _ = std::fs::create_dir_all(d);
-                }
-                let _ = std::fs::write(&f, format!("{{\"middle_c\":\"{}\"}}\n", if self.middle_c3 { "C3" } else { "C4" }));
+                save_settings(self.middle_c3, self.lang);
+                ui.close();
+            }
+            if ui.button(t.other_language).clicked() {
+                self.lang = if self.lang == Lang::Zh { Lang::En } else { Lang::Zh };
+                save_settings(self.middle_c3, self.lang);
                 ui.close();
             }
         });
@@ -1263,12 +1295,12 @@ impl App {
                             self.top = hi + 4.0;
                             self.ppn = (560.0 / (hi - lo + 8.0)).clamp(8.0, 30.0);
                         }
-                        self.status = format!("就緒：{} 個音", self.notes.len());
+                        self.status = fill(self.t().notes, &[&self.notes.len()]);
                         self.renderer = Some(Renderer::start(&t, ctx.clone()));
                         self.take = Some(t);
                         if self.load_project() {
                             self.render();
-                            self.status = format!("就緒：{} 個音（讀入存檔）", self.notes.len());
+                            self.status = fill(self.t().notes, &[&self.notes.len()]);
                         }
                         // PE_DEMO=seconds: that note up a semitone and selected, the view on it (for screenshots)
                         if let Some(at) = std::env::var("PE_DEMO").ok().and_then(|v| v.parse::<f64>().ok()) {
@@ -1288,7 +1320,7 @@ impl App {
                             }
                         }
                     }
-                    Err(e) => self.status = format!("讀取失敗：{e}"),
+                    Err(e) => self.status = fill(self.t().open_failed, &[&e]),
                 }
             }
         }
@@ -1317,11 +1349,19 @@ impl App {
                     None => self.name.clone(),
                 }).color(MUTED).monospace());
                 ui.add_space(16.0);
-                for (tool, label) in TOOLS {
-                    ui.selectable_value(&mut self.tool, tool, label);
+                let t = self.t();
+                for (k, tool) in TOOLS.into_iter().enumerate() {
+                    ui.selectable_value(&mut self.tool, tool, t.tools[k]).on_hover_text(t.tool_tips[k]);
                 }
                 ui.add_space(16.0);
-                if ui.button(if self.play.is_some() { "❚❚" } else { "▶" }).clicked() {
+                if ui.add_enabled(!self.undo.is_empty(), egui::Button::new(t.undo)).on_hover_text(t.undo_tip).clicked() {
+                    self.undo_step();
+                }
+                if ui.add_enabled(!self.redo.is_empty(), egui::Button::new(t.redo)).on_hover_text(t.redo_tip).clicked() {
+                    self.redo_step();
+                }
+                ui.add_space(16.0);
+                if ui.button(if self.play.is_some() { "❚❚" } else { "▶" }).on_hover_text(t.play_tip).clicked() {
                     if self.play.is_some() {
                         self.playhead = self.now();
                         self.stop();
@@ -1329,22 +1369,22 @@ impl App {
                         self.start(self.playhead);
                     }
                 }
-                if ui.selectable_label(self.listen_take, if self.listen_take { "聽：原音" } else { "聽：修正後" }).clicked() {
+                if ui.selectable_label(self.listen_take, if self.listen_take { t.original } else { t.edited }).on_hover_text(t.listen_tip).clicked() {
                     self.listen_take = !self.listen_take;
                     if self.play.is_some() {
                         let at = self.now();
                         self.start(at);
                     }
                 }
-                ui.toggle_value(&mut self.snap, "吸附");
+                ui.toggle_value(&mut self.snap, t.snap).on_hover_text(t.snap_tip);
                 // the key, by hand only: nothing here looks at the take
                 let names = ["C", "C♯", "D", "E♭", "E", "F", "F♯", "G", "A♭", "A", "B♭", "B"];
                 let label = |k: Option<Scale>| match k {
-                    None => "半音（不限調）".to_string(),
-                    Some(k) => format!("{} {}", names[k.root as usize], if k.minor { "小調" } else { "大調" }),
+                    None => t.chromatic.to_string(),
+                    Some(k) => format!("{} {}", names[k.root as usize], if k.minor { t.minor } else { t.major }),
                 };
                 let before = self.scale;
-                let tag = ui.label("調");
+                let tag = ui.label(t.key);
                 egui::ComboBox::from_id_salt("scale").selected_text(label(self.scale)).height(480.0).show_ui(ui, |ui| {
                     ui.selectable_value(&mut self.scale, None, label(None));
                     for minor in [false, true] {
@@ -1362,10 +1402,10 @@ impl App {
                     self.report();
                 }
                 if !self.path.is_empty() {
-                    if ui.button(if self.dirty { "存檔 ●" } else { "存檔" }).clicked() {
+                    if ui.button(if self.dirty { format!("{} ●", t.save) } else { t.save.to_string() }).on_hover_text("Ctrl+S").clicked() {
                         self.save();
                     }
-                    if ui.button("匯出").clicked() {
+                    if ui.button(t.export).on_hover_text(t.export_tip).clicked() {
                         self.export();
                     }
                 }
@@ -1378,19 +1418,20 @@ impl App {
             ui.horizontal_centered(|ui| {
                 let one = (self.sel.len() == 1).then(|| self.notes[*self.sel.iter().next().unwrap()].clone());
                 let c3 = self.middle_c3;
+                let t = self.t();
                 let name = |m: f64| {
                     let near = m.round() as i64;
                     format!("{} {:+.0} cent", note_name(near, c3), (m - near as f64) * 100.0)
                 };
                 let cells: [(&str, String, Color32); 5] = match &one {
                     Some(n) => [
-                        ("音高", name(n.pitch + n.shift / 100.0), TEXT),
-                        ("移動", format!("{:+.1} cent", n.shift), if n.shift > 0.0 { UP } else if n.shift < 0.0 { DOWN } else { TEXT }),
-                        ("顫音", format!("{:.0} %", n.modulation * 100.0), TEXT),
-                        ("漂移", format!("{:.0} %", n.drift * 100.0), TEXT),
-                        ("音量", format!("{:+.1} dB", n.gain), TEXT),
+                        (t.cell_pitch, name(n.pitch + n.shift / 100.0), TEXT),
+                        (t.cell_shift, format!("{:+.1} cent", n.shift), if n.shift > 0.0 { UP } else if n.shift < 0.0 { DOWN } else { TEXT }),
+                        (t.cell_vibrato, format!("{:.0} %", n.modulation * 100.0), TEXT),
+                        (t.cell_drift, format!("{:.0} %", n.drift * 100.0), TEXT),
+                        (t.cell_volume, format!("{:+.1} dB", n.gain), TEXT),
                     ],
-                    None => [("音高", "—".into(), MUTED), ("移動", "—".into(), MUTED), ("顫音", "—".into(), MUTED), ("漂移", "—".into(), MUTED), ("音量", "—".into(), MUTED)],
+                    None => [(t.cell_pitch, "—".into(), MUTED), (t.cell_shift, "—".into(), MUTED), (t.cell_vibrato, "—".into(), MUTED), (t.cell_drift, "—".into(), MUTED), (t.cell_volume, "—".into(), MUTED)],
                 };
                 for (k, v, col) in cells {
                     egui::Frame::new().stroke(Stroke::new(1.0, GRID)).inner_margin(egui::Margin::symmetric(8, 4)).show(ui, |ui| {
@@ -1403,13 +1444,13 @@ impl App {
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let text = match &one {
-                        Some(n) => format!("原唱 {}  {:.2}–{:.2} s", name(n.pitch), n.a as f64 * HOP, n.b as f64 * HOP),
+                        Some(n) => fill(t.take_note, &[&name(n.pitch), &format!("{:.2}–{:.2} s", n.a as f64 * HOP, n.b as f64 * HOP)]),
                         None if self.sel_bump.is_some() => {
                             let b = &self.bumps[self.sel_bump.unwrap()];
-                            format!("推拉 {:+.1} cent  寬 {:.0} ms（[ ] 調寬度，Delete 刪除）  {:.2} s", b.cents, b.sigma * HOP * 1000.0, b.at * HOP)
+                            fill(t.bend, &[&format!("{:+.1} cent", b.cents), &format!("{:.0} ms", b.sigma * HOP * 1000.0)])
                         }
-                        None if self.sel.len() > 1 => format!("選取 {} 個音", self.sel.len()),
-                        None => "點音符選取；X 切分、J 合併、R 還原".into(),
+                        None if self.sel.len() > 1 => fill(t.selected, &[&self.sel.len()]),
+                        None => String::new(),
                     };
                     ui.label(egui::RichText::new(text).color(MUTED).monospace().size(11.0));
                 });
@@ -1568,7 +1609,7 @@ mod tests {
         };
         let mut h = open_audio(None, told.clone());
         assert!(h.state().path.is_empty() && h.state().name == "captured");
-        assert!(h.query_by_label("存檔").is_none(), "no save button: the host keeps it");
+        assert!(h.query_by_label(h.state().t().save).is_none(), "no save button: the host keeps it");
         let ppn = h.state().ppn as f32;
         let p = at(&h, 0);
         drag(&mut h, p, p - Vec2::new(0.0, 1.2 * ppn));
@@ -1613,9 +1654,9 @@ mod tests {
         let p = at(&h, 0);
         drag(&mut h, p, p - Vec2::new(0.0, 1.2 * ppn));
         // the render comes from its thread: the status says so meanwhile, then the audio is there
-        assert!(h.state().status.starts_with("渲染中") || h.state().renderer.as_ref().unwrap().done == h.state().renderer.as_ref().unwrap().gen);
+        // (the render comes from its thread; the status meanwhile says it is processing)
         h.state_mut().take_renders(true);
-        assert!(h.state().status.starts_with("渲染完成"), "{}", h.state().status);
+        assert!(h.state().renderer.as_ref().is_some_and(|r| r.done == r.gen) && h.state().status.is_empty(), "{}", h.state().status);
         let a = h.state();
         assert!((a.notes[0].pitch + a.notes[0].shift / 100.0 - 58.0).abs() < 1e-3, "snapped: shift {}", a.notes[0].shift);
         assert!(a.sel.contains(&0) && a.dirty);
@@ -1642,6 +1683,13 @@ mod tests {
         h.key_press_modifiers(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z);
         h.run_steps(2);
         assert_eq!(h.state().notes[1].shift, 0.0, "redo");
+        // the same by the toolbar's buttons
+        h.get_by_label(h.state().t().undo).click();
+        h.run_steps(2);
+        assert_eq!(h.state().notes[1].shift, s1, "the undo button");
+        h.get_by_label(h.state().t().redo).click();
+        h.run_steps(2);
+        assert_eq!(h.state().notes[1].shift, 0.0, "the redo button");
         // X cuts the selected note (a steady one: in its middle), J joins the two parts again
         let p = at(&h, 1);
         click(&mut h, p);
@@ -1722,28 +1770,42 @@ mod tests {
             h.step();
             h.event(egui::Event::PointerButton { pos: c, button: egui::PointerButton::Secondary, pressed: false, modifiers: Modifiers::NONE });
             h.run_steps(3);
-            let items: Vec<_> = h.get_all_by_label("3 漂移").collect();
+            let drift = h.state().t().tools[2];
+            let items: Vec<_> = h.get_all_by_label(drift).collect();
             assert_eq!(items.len(), 2, "the toolbar and the menu");
             items[1].click();
             h.run_steps(3);
             assert!(h.state().tool == Tool::Drift, "the menu's tool");
-            assert_eq!(h.get_all_by_label("3 漂移").count(), 1, "and the menu closed");
+            assert_eq!(h.get_all_by_label(drift).count(), 1, "and the menu closed");
             // middle C as C3: chosen in the menu, kept in the settings
             h.event(egui::Event::PointerButton { pos: c, button: egui::PointerButton::Secondary, pressed: true, modifiers: Modifiers::NONE });
             h.step();
             h.event(egui::Event::PointerButton { pos: c, button: egui::PointerButton::Secondary, pressed: false, modifiers: Modifiers::NONE });
             h.run_steps(3);
-            h.get_by_label("中央 C 標成 C3").click();
+            h.get_by_label(h.state().t().middle_c3).click();
             h.run_steps(3);
             assert!(h.state().middle_c3);
-            assert_eq!(std::fs::read_to_string(dir.join("settings.json")).unwrap().trim(), r#"{"middle_c":"C3"}"#);
+            let saved: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(dir.join("settings.json")).unwrap()).unwrap();
+            assert_eq!(saved["middle_c"], "C3");
+            // the other language from the same menu: the tools' names change, and it is kept
+            let before = h.state().lang;
+            h.event(egui::Event::PointerButton { pos: c, button: egui::PointerButton::Secondary, pressed: true, modifiers: Modifiers::NONE });
+            h.step();
+            h.event(egui::Event::PointerButton { pos: c, button: egui::PointerButton::Secondary, pressed: false, modifiers: Modifiers::NONE });
+            h.run_steps(3);
+            h.get_by_label(h.state().t().other_language).click();
+            h.run_steps(3);
+            assert_ne!(h.state().lang, before);
+            assert!(h.query_by_label(h.state().t().tools[0]).is_some(), "the toolbar in the other language");
+            let saved: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(dir.join("settings.json")).unwrap()).unwrap();
+            assert_eq!(saved["lang"], h.state().lang.code());
             h.key_press(Key::Num1);
             h.step();
         }
         // a key picked by hand (C major): the arrows step through it, the drag lands in it
-        h.get_by_label("調").click();
+        h.get_by_label(h.state().t().key).click();
         h.run_steps(2);
-        h.get_by_label("C 大調").click();
+        h.get_by_label(&format!("C {}", h.state().t().major)).click();
         h.run_steps(2);
         assert_eq!(h.state().scale, Some(Scale { root: 0, minor: false }));
         h.key_press(Key::End);
