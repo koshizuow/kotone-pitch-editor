@@ -28,7 +28,10 @@ cp "$cw/external/vst3sdk/LICENSE.txt" "$d/licenses/vst3sdk-LICENSE.txt"
 cp "$cw/external/clap-wrapper/LICENSE" "$d/licenses/clap-wrapper-LICENSE.txt"
 cp "$cw/external/clap/LICENSE" "$d/licenses/clap-LICENSE.txt"
 (cd "$here" && cargo metadata --format-version 1 | python3 tools/crate_licenses.py) > "$d/licenses/rust-crates.txt"
-sed -n '/^## Install/,/^## P0 prototype/p' "$here/README.md" | sed '$d' > "$d/INSTALL.md"
+# the install notes: the README's requirements and install sections
+sed -n '/^## Requirements/,/^## Building from source/p' "$here/README.md" | sed '$d' > "$d/INSTALL.md"
+sed -n '/^## 系統需求/,/^## 從原始碼建置/p' "$here/README.zh-TW.md" | sed '$d' > "$d/INSTALL.zh-TW.md"
+[ -s "$d/INSTALL.md" ] && [ -s "$d/INSTALL.zh-TW.md" ] || { echo "the install notes are empty"; exit 1; }
 mkdir -p "$out"
 if [ $os = linux ]; then
   strip "$d/$exe" "$d/kotone.clap" "$d/Kotone.vst3/Contents/$arch/$bin"
