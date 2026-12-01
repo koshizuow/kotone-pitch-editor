@@ -2,7 +2,30 @@
 
 Kotone (琴音) is a pitch editor for recorded vocals: the notes are moved by hand, nothing is tuned automatically. A
 standalone window and a CLAP / VST3 plug-in (ARA 2, or capture mode where the DAW has no ARA). The P0 prototype below (Python) is frozen.
-Licensed under the Apache License 2.0 (`LICENSE`); `third_party/` keeps its own licenses.
+Licensed under the Apache License 2.0 (`LICENSE`); `third_party/` keeps its own licenses, and the packages' other
+parts are listed in `THIRD-PARTY.md`.
+
+## Install (0.1, a preview)
+
+The packages on the Releases page (`kotone-VERSION-windows-x64.zip`, `kotone-VERSION-linux-x86_64.tar.gz`) hold:
+
+- `kotone-models/`: the pitch model. Copy the folder's contents to `%LOCALAPPDATA%\kotone\models` (Windows) or
+  `~/.local/share/kotone/models` (Linux), so that `rmvpe.ncnn.param` is directly in it. The plug-ins and the
+  standalone window look there (the standalone also finds `kotone-models` beside itself).
+- `kotone.clap`: the CLAP plug-in. Into `C:\Program Files\Common Files\CLAP` or `~/.clap`.
+- `Kotone.vst3`: the VST3 plug-in, with ARA 2. Into `C:\Program Files\Common Files\VST3` or `~/.vst3`.
+- `kotone` / `kotone.exe`: the standalone window, `kotone TAKE.wav` (on Windows a WAV can be dropped on the
+  program). Ctrl+S saves the edits beside the take, Ctrl+E exports `TAKE_edited.wav`.
+
+Needs: Windows 10 or 11, x64, with Microsoft's Visual C++ Redistributable 2015–2022 (x64)
+(https://aka.ms/vs/17/release/vc_redist.x64.exe; most machines with audio software have it); or Linux x86_64 with
+glibc 2.39 or newer (Ubuntu 24.04, Debian 13, Fedora 40 or newer), X11 or XWayland.
+
+In a DAW with ARA 2, put Kotone (VST3) on the track and open its window: it shows the take under
+the selection. Checked in REAPER 7 (Windows and Linux) only so far. In a DAW without ARA, or with the CLAP: turn on
+Capture, play the stretch, turn it off, then edit (see `plugin/` below). The notes are found, never tuned: every
+move is by hand. Not yet: time stretching, starting the DAW's transport from the window, other DAWs checked, a
+file dialog in the standalone window.
 
 ## P0 prototype
 
