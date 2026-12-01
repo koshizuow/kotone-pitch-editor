@@ -394,8 +394,10 @@ impl egui_baseview::App for Editor {
                 egui::CentralPanel::default().show(ui, |_| {});
             }
         }
-        // the host's playhead moves without input: keep drawing while it plays
-        if self.inner.shared.playing.load(Ordering::Relaxed) || armed || (self.frames < 100 && std::env::var_os("PE_SHOT").is_some()) {
+        // the host's playhead moves without input: keep drawing while it plays (tests: also until PE_ARA_TEST_EDIT and
+        // PE_ARA_TEST_UNDO are applied, which happens in frames, after an analysis that may take seconds)
+        let test_pending = std::env::var_os("PE_ARA_TEST_EDIT").is_some() && (!TEST_EDITED.load(Ordering::Relaxed) || (self.ara_history_back && std::env::var_os("PE_ARA_TEST_UNDO").is_some()));
+        if self.inner.shared.playing.load(Ordering::Relaxed) || armed || test_pending || (self.frames < 100 && std::env::var_os("PE_SHOT").is_some()) {
             ctx.request_repaint();
         }
     }
