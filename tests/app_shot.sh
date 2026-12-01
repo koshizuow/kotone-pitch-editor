@@ -3,6 +3,7 @@
 #   tests/app_shot.sh TAKE.wav OUT.png
 set -e
 cd "$(dirname "$0")/.."
+[ -f local.env ] && . ./local.env && export PE_MODELS
 raw=$(mktemp)
 PE_SHOT=$raw PE_DEMO=${PE_DEMO:-163.7} timeout 120 xvfb-run -a -s "-screen 0 1400x800x24" ./target/release/pitch-editor "$1" 2>/dev/null
 python3 - "$raw" "$2" <<'PY'

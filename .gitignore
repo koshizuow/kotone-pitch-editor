@@ -6,3 +6,4 @@ core/tests/golden/
 bench/*/target/
 *.pe.json
 target-*/
+local.env
