@@ -6,6 +6,9 @@ Python on Linux; the editor is a web page served on the LAN. Plan and decisions:
 
     python -m pe.server TAKE.wav [--port 8796] [--project DIR]
 
+(PE_EXTERNAL: the folder with RVC's `rvc_rmvpe.py` and the stub; PE_RMVPE: the weights; PE_PROJECTS: where projects
+go. Machine-specific values go in `local.env`, which is not in the repository: `set -a; . ./local.env; set +a`.)
+
 - `pe/analysis.py`: RMVPE pitch (10 ms), notes cut where the pitch settles on another semitone (MIN_HOLD 60 ms);
   each note's pitch is the median of its steadier middle. Chromatic, no key.
 - `pe/render.py`: each note's gain (dB, 10 ms ramps, no PSOLA) applied last; its shift (cents), and its modulation and drift scaled (drift: its pitch's 350 ms moving
@@ -48,6 +51,15 @@ reads, window-sum normalised) and the renderer (spans with context, exact entry,
 `pe-render TAKE.wav F0.f64 EDITS.json OUT.wav` (crate `cli`); `tests/check_rust_render.py` measures it with RMVPE next
 to the Praat prototype, `tests/quality.py` compares HNR and the spectral envelope; `core/tests/psola.rs` runs on a
 made voice.
+
+`plugin/` (crate `pitch-editor-plugin`): the editor as a CLAP plug-in in capture mode. Turn on Capture (the
+button above the editor, or the parameter) and play the track in the host: it is recorded by song position; turn it
+off and it becomes the take, edited in the same editor, its render played in place of the track over that stretch.
+The take, its f0 and the edits are kept in the host's project; a loaded project is rendered without opening the
+window. The build's `libpitch_editor_plugin.so` / `.dll` is the `.clap` file; the pitch model goes in
+`pitch-editor-models/` beside it (or PE_MODELS). `cargo test -p pitch-editor-plugin` drives it through its C entry;
+`examples/x11_host.rs` opens its window in a bare X11 window (PE_CLAP=FILE.clap loads the built file as a host
+does). Not yet: VST3, ARA, starting the host's transport from the editor.
 
 `app/` (crate `pitch-editor`): the native window (egui / eframe), look C. `./run.sh TAKE.wav`. Tools 1 pitch,
 2 vibrato, 3 drift, 4 gain, 5 scissors, 6 push (a Gaussian push on the pitch; [ ] its width); X cut (Shift+X at the playhead), J join, R reset, arrows, Ctrl+Z, Space,

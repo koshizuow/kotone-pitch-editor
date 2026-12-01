@@ -4,7 +4,8 @@ check of the export against PyTorch on a real take's mel.
 Input: log mel (1, 128, T) with T a multiple of 32; output: salience (1, T, 360)."""
 import sys
 import numpy as np, torch, soundfile, librosa
-sys.path[:0] = ['/path/to/work/dev/external/rvc_stub', '/path/to/work/dev/external']
+_ext = __import__('os').environ.get('PE_EXTERNAL', 'external')  # the folder with rvc_stub/ and rvc_rmvpe.py
+sys.path[:0] = [_ext + '/rvc_stub', _ext]
 from rvc_rmvpe import E2E, MelSpectrogram
 
 w, out, take = sys.argv[1:4]

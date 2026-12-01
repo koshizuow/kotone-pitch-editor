@@ -2797,6 +2797,7 @@ dependencies = [
  "egui",
  "egui-baseview",
  "hound",
+ "libloading",
  "pitch-core",
  "pitch-editor",
  "raw-window-handle",

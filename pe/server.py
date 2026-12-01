@@ -115,7 +115,7 @@ def main():
     ap.add_argument('take'); ap.add_argument('--port', type=int, default=8796)
     ap.add_argument('--project', default=None)
     a = ap.parse_args()
-    folder = a.project or os.path.join('/path/to/work/tmp/pitch-editor/projects', os.path.splitext(os.path.basename(a.take))[0].replace(' ', '_'))
+    folder = a.project or os.path.join(os.environ.get('PE_PROJECTS', 'projects'), os.path.splitext(os.path.basename(a.take))[0].replace(' ', '_'))
     Handler.P = Project(a.take, folder)
     print(f'{a.take}: {len(Handler.P.notes)} notes; http://0.0.0.0:{a.port}/', flush=True)
     ThreadingHTTPServer(('0.0.0.0', a.port), Handler).serve_forever()

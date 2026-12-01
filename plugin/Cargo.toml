@@ -19,3 +19,4 @@ raw-window-handle = "0.6"
 [dev-dependencies]
 x11rb = "0.13"
 hound = "3"
+libloading = "0.8"

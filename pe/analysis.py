@@ -4,15 +4,15 @@ pitch: RMVPE (RVC's MIT weights), 10 ms frames, Hz (0 where unvoiced), on the GP
 notes: each voiced run cut where the pitch moves to another semitone and stays there (MIN_HOLD), as Melodyne,
 VariAudio and Flex Pitch segment; a note's pitch is the median of its steadier part. Chromatic, no key: nothing is
 judged right or wrong here, the person decides."""
-import sys
+import os, sys
 import numpy as np
 from scipy.ndimage import median_filter
 
 HOP = .01                 # s per frame
 MIN_HOLD = .06            # s a new semitone must last to start a note (shorter: a glide or an ornament)
 MIN_NOTE = .05            # s; shorter notes are merged into the one before
-EXTERNAL = '/path/to/work/dev/external'
-RMVPE_WEIGHTS = '/path/to/work/assets/models/pitch/rmvpe.pt'
+EXTERNAL = os.environ.get('PE_EXTERNAL', 'external')  # the folder with rvc_stub/ and rvc_rmvpe.py
+RMVPE_WEIGHTS = os.environ.get('PE_RMVPE', 'rmvpe.pt')
 
 
 def pitch_hz(x, rate):

@@ -3,7 +3,8 @@
 //! main-thread callbacks and playing blocks, then the screen saved with ImageMagick's `import`.
 //!
 //!     cargo run -p pitch-editor-plugin --example x11_host -- TAKE.wav F0.f64 OUT.png [SECONDS]
-//! (on a virtual screen: xvfb-run -a -s "-screen 0 1280x800x24" …; PE_MODELS as for the plug-in)
+//! (on a virtual screen: xvfb-run -a -s "-screen 0 1280x800x24" …; PE_MODELS as for the plug-in;
+//! PE_CLAP=FILE.clap loads that file as a host does, instead of the plug-in built into this program)
 use clap_sys::ext::gui::*;
 use clap_sys::ext::state::*;
 use clap_sys::factory::plugin_factory::*;
@@ -72,8 +73,14 @@ fn main() {
             request_process: Some(host_nothing),
             request_callback: Some(host_callback),
         }));
-        assert!((clap_entry.init.unwrap())(c"".as_ptr()));
-        let f = (clap_entry.get_factory.unwrap())(CLAP_PLUGIN_FACTORY_ID.as_ptr()) as *const clap_plugin_factory;
+        let lib = std::env::var("PE_CLAP").ok().map(|p| libloading::Library::new(p).expect("the .clap file"));
+        let entry: &clap_sys::entry::clap_plugin_entry = match &lib {
+            Some(l) => &**l.get::<*const clap_sys::entry::clap_plugin_entry>(b"clap_entry").expect("clap_entry"),
+            None => &clap_entry,
+        };
+        let path = std::ffi::CString::new(std::env::var("PE_CLAP").unwrap_or_default()).unwrap();
+        assert!((entry.init.unwrap())(path.as_ptr()));
+        let f = (entry.get_factory.unwrap())(CLAP_PLUGIN_FACTORY_ID.as_ptr()) as *const clap_plugin_factory;
         let d = ((*f).get_plugin_descriptor.unwrap())(f, 0);
         let p = ((*f).create_plugin.unwrap())(f, host, (*d).id);
         assert!(((*p).init.unwrap())(p));
@@ -101,6 +108,8 @@ fn main() {
         (gui.destroy.unwrap())(p);
         ((*p).deactivate.unwrap())(p);
         ((*p).destroy.unwrap())(p);
+        (entry.deinit.unwrap())();
+        drop(lib);
         println!("{} after {seconds} s", if ok { "saved the screen" } else { "could not save the screen" });
     }
 }

@@ -3,7 +3,8 @@ then a check against PyTorch on the saved mel. Run from the output folder.
     export_rmvpe_ncnn.py WEIGHTS.pt MEL.npy SALIENCE.npy"""
 import sys, time
 import numpy as np, torch
-sys.path[:0] = ['/path/to/work/dev/external/rvc_stub', '/path/to/work/dev/external']
+_ext = __import__('os').environ.get('PE_EXTERNAL', 'external')  # the folder with rvc_stub/ and rvc_rmvpe.py
+sys.path[:0] = [_ext + '/rvc_stub', _ext]
 from rvc_rmvpe import E2E
 import pnnx
 w, melp, refp = sys.argv[1:4]
