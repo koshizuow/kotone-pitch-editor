@@ -1,11 +1,14 @@
 //! The CLAP side: the entry, the factory, the plug-in with its audio ports (one stereo in, one stereo out, in place),
 //! one parameter (Capture: while on, the track is recorded as the host plays), and its state in the host's project.
 //! Turning Capture off makes what was recorded the take: from then on it plays in its place (the render, once there
-//! are edits).
+//! are edits). In a DAW with ARA (ara.rs) the plug-in reads the track's audio itself: bound as playback renderer, it
+//! plays the regions the DAW assigns it in place of the track, and Capture is not needed.
+use crate::ara::{Plan, Renderer};
 use crate::engine::{Capture, Engine, Playback, Shared};
 use crate::state::Saved;
 use clap_sys::events::*;
 use clap_sys::ext::audio_ports::*;
+use clap_sys::ext::configurable_audio_ports::*;
 use clap_sys::ext::gui::CLAP_EXT_GUI;
 use clap_sys::ext::params::*;
 use clap_sys::ext::state::*;
@@ -18,16 +21,16 @@ use clap_sys::process::*;
 use clap_sys::stream::*;
 use clap_sys::version::CLAP_VERSION;
 use std::ffi::{c_char, c_void, CStr};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// the longest take: ten minutes of song from its start
 const MAX_SECONDS: f64 = 600.0;
 const CAPTURE: clap_id = 0;
 
-struct Ptrs([*const c_char; 3]);
+struct Ptrs([*const c_char; 5]);
 unsafe impl Sync for Ptrs {}
-static FEATURES: Ptrs = Ptrs([c"audio-effect".as_ptr(), c"stereo".as_ptr(), std::ptr::null()]);
+static FEATURES: Ptrs = Ptrs([c"audio-effect".as_ptr(), c"stereo".as_ptr(), c"mono".as_ptr(), c"ara:supported".as_ptr(), std::ptr::null()]);
 
 struct Desc(clap_plugin_descriptor);
 unsafe impl Sync for Desc {}
@@ -86,6 +89,10 @@ pub struct Inner {
     want_rescan: AtomicBool,
     /// the folder with the pitch model
     pub models: String,
+    /// the ARA playback renderer (idle unless the DAW binds the instance to its ARA document)
+    pub renderer: Arc<Renderer>,
+    /// the channels of the main ports (1 or 2; the DAW may ask for mono)
+    channels: AtomicU32,
 }
 
 /// One instance
@@ -96,6 +103,9 @@ pub struct Plugin {
     engine: Option<Engine>,
     scratch: Vec<Vec<f32>>,
     gui: Option<crate::gui::Gui>,
+    /// the ARA binding (answers the ARA plug-in extension) and the audio thread's plan of regions
+    ara: Option<ara2_bridge_companion::clap::ClapAraPluginAdapter>,
+    plan: Option<Arc<Plan>>,
 }
 
 unsafe fn this<'a>(p: *const clap_plugin) -> &'a mut Plugin {
@@ -237,7 +247,9 @@ impl Inner {
 
 // ---- the plug-in's functions
 
-unsafe extern "C" fn init(_: *const clap_plugin) -> bool {
+unsafe extern "C" fn init(p: *const clap_plugin) -> bool {
+    let s = this(p);
+    s.ara = crate::ara::attach(p, &s.inner.renderer);
     true
 }
 
@@ -252,6 +264,10 @@ unsafe extern "C" fn activate(p: *const clap_plugin, rate: f64, _min: u32, max: 
     s.scratch = vec![vec![0.0; max as usize]; 2];
     s.engine = Some(Engine::new(s.inner.shared.clone()));
     s.inner.ready_buffer();
+    s.inner.renderer.set_rate(rate);
+    if let Some(a) = &s.ara {
+        let _ = a.observe_activation();
+    }
     // what played before (a take captured at another rate is not played: its samples would be off in time)
     let (cur, take_rate) = (s.inner.current.lock().unwrap().clone(), s.inner.doc.lock().unwrap().rate);
     if let (Some(c), true) = (cur, take_rate as f64 == rate) {
@@ -261,7 +277,12 @@ unsafe extern "C" fn activate(p: *const clap_plugin, rate: f64, _min: u32, max: 
 }
 
 unsafe extern "C" fn deactivate(p: *const clap_plugin) {
-    this(p).engine = None;
+    let s = this(p);
+    s.engine = None;
+    s.plan = None;
+    if let Some(a) = &s.ara {
+        let _ = a.observe_deactivation();
+    }
 }
 
 unsafe extern "C" fn start_processing(_: *const clap_plugin) -> bool {
@@ -327,6 +348,21 @@ unsafe fn process_block(p: *const clap_plugin, pr: *const clap_process) -> clap_
     if out.data32.is_null() || chans == 0 || n > s.scratch[0].len() {
         return CLAP_PROCESS_ERROR;
     }
+    if s.inner.renderer.playing_regions.load(Ordering::Relaxed) {
+        // ARA: the regions in place of the track (the input is not used), silence while the DAW is stopped
+        if let Some(new) = s.inner.renderer.take_plan() {
+            s.plan = Some(new);
+        }
+        let mut o0 = std::slice::from_raw_parts_mut(*out.data32, n);
+        let mut o1 = if chans == 2 { Some(std::slice::from_raw_parts_mut(*out.data32.add(1), n)) } else { None };
+        let mut outs: [&mut [f32]; 2] = [&mut o0, o1.as_deref_mut().unwrap_or(&mut [])];
+        let outs = &mut outs[..chans];
+        match (&s.plan, at) {
+            (Some(plan), Some(a)) => plan.render(outs, a as i64),
+            _ => outs.iter_mut().for_each(|o| o.fill(0.0)),
+        }
+        return CLAP_PROCESS_CONTINUE;
+    }
     // the input copied aside first (the host may hand the same buffers in and out)
     let inp = (pr.audio_inputs_count > 0 && !pr.audio_inputs.is_null()).then(|| &*pr.audio_inputs);
     let in_chans = inp.map_or(0, |b| (b.channel_count as usize).min(2));
@@ -351,9 +387,14 @@ unsafe fn process_block(p: *const clap_plugin, pr: *const clap_process) -> clap_
     CLAP_PROCESS_CONTINUE
 }
 
-unsafe extern "C" fn get_extension(_: *const clap_plugin, id: *const c_char) -> *const c_void {
+unsafe extern "C" fn get_extension(p: *const clap_plugin, id: *const c_char) -> *const c_void {
+    let raw = id;
     let id = CStr::from_ptr(id);
-    if id == CLAP_EXT_AUDIO_PORTS {
+    if id.to_bytes().starts_with(b"org.ara-audio.") {
+        crate::ara::plugin_extension(p, raw)
+    } else if id == CLAP_EXT_CONFIGURABLE_AUDIO_PORTS || id == CLAP_EXT_CONFIGURABLE_AUDIO_PORTS_COMPAT {
+        &CONFIGURABLE_PORTS as *const _ as *const c_void
+    } else if id == CLAP_EXT_AUDIO_PORTS {
         &AUDIO_PORTS as *const _ as *const c_void
     } else if id == CLAP_EXT_PARAMS {
         &PARAMS as *const _ as *const c_void
@@ -387,7 +428,7 @@ unsafe extern "C" fn ports_count(_: *const clap_plugin, _is_input: bool) -> u32 
     1
 }
 
-unsafe extern "C" fn ports_get(_: *const clap_plugin, index: u32, is_input: bool, info: *mut clap_audio_port_info) -> bool {
+unsafe extern "C" fn ports_get(p: *const clap_plugin, index: u32, is_input: bool, info: *mut clap_audio_port_info) -> bool {
     if index != 0 {
         return false;
     }
@@ -395,13 +436,35 @@ unsafe extern "C" fn ports_get(_: *const clap_plugin, index: u32, is_input: bool
     i.id = 0;
     write_name(&mut i.name, if is_input { "Input" } else { "Output" });
     i.flags = CLAP_AUDIO_PORT_IS_MAIN;
-    i.channel_count = 2;
-    i.port_type = CLAP_PORT_STEREO.as_ptr();
+    let n = this(p).inner.channels.load(Ordering::Relaxed);
+    i.channel_count = n;
+    i.port_type = if n == 1 { CLAP_PORT_MONO.as_ptr() } else { CLAP_PORT_STEREO.as_ptr() };
     i.in_place_pair = 0;
     true
 }
 
 static AUDIO_PORTS: clap_plugin_audio_ports = clap_plugin_audio_ports { count: Some(ports_count), get: Some(ports_get) };
+
+/// mono or stereo, the same in and out (the official ARA test host asks for mono for a mono file)
+unsafe extern "C" fn can_configure(_: *const clap_plugin, req: *const clap_audio_port_configuration_request, n: u32) -> bool {
+    if req.is_null() || n == 0 {
+        return false;
+    }
+    let r = std::slice::from_raw_parts(req, n as usize);
+    let c = r[0].channel_count;
+    (c == 1 || c == 2) && r.iter().all(|x| x.port_index == 0 && x.channel_count == c)
+}
+
+unsafe extern "C" fn configure(p: *const clap_plugin, req: *const clap_audio_port_configuration_request, n: u32) -> bool {
+    if !can_configure(p, req, n) {
+        return false;
+    }
+    this(p).inner.channels.store((*req).channel_count, Ordering::Relaxed);
+    true
+}
+
+static CONFIGURABLE_PORTS: clap_plugin_configurable_audio_ports =
+    clap_plugin_configurable_audio_ports { can_apply_configuration: Some(can_configure), apply_configuration: Some(configure) };
 
 fn write_name(dst: &mut [c_char], s: &str) {
     let b = s.as_bytes();
@@ -567,10 +630,14 @@ unsafe extern "C" fn factory_create(_: *const clap_plugin_factory, host: *const 
             want_dirty: AtomicBool::new(false),
             want_rescan: AtomicBool::new(false),
             models: models_dir(),
+            renderer: Renderer::new(),
+            channels: AtomicU32::new(2),
         }),
         engine: None,
         scratch: Vec::new(),
         gui: None,
+        ara: None,
+        plan: None,
     }));
     (*p).clap.plugin_data = p as *mut c_void;
     &(*p).clap
@@ -620,10 +687,14 @@ unsafe extern "C" fn entry_init(path: *const c_char) -> bool {
 unsafe extern "C" fn entry_deinit() {}
 
 unsafe extern "C" fn entry_factory(id: *const c_char) -> *const c_void {
-    if !id.is_null() && CStr::from_ptr(id) == CLAP_PLUGIN_FACTORY_ID {
+    if id.is_null() {
+        return std::ptr::null();
+    }
+    let id = CStr::from_ptr(id);
+    if id == CLAP_PLUGIN_FACTORY_ID {
         &FACTORY as *const _ as *const c_void
     } else {
-        std::ptr::null()
+        crate::ara::entry_factory(id.to_str().unwrap_or(""))
     }
 }
 

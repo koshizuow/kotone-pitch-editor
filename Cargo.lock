@@ -209,6 +209,46 @@ dependencies = [
 ]
 
 [[package]]
+name = "ara2-bridge-companion"
+version = "0.3.0"
+dependencies = [
+ "ara2-bridge-core",
+ "ara2-bridge-plugin",
+ "ara2-bridge-sys",
+ "bitflags 2.13.2",
+]
+
+[[package]]
+name = "ara2-bridge-core"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "13a3d7ec3432e0cf170c50c5e7cb30d67ee3cf2145f04b18de74bb919060b64a"
+dependencies = [
+ "ara2-bridge-sys",
+ "base64",
+ "bitflags 2.13.2",
+ "crossbeam-queue",
+ "parking_lot",
+ "quick-xml",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "ara2-bridge-plugin"
+version = "0.3.0"
+dependencies = [
+ "ara2-bridge-core",
+ "ara2-bridge-sys",
+ "bitflags 2.13.2",
+]
+
+[[package]]
+name = "ara2-bridge-sys"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6cf9d3c135a26222784f66636c6e6e21ae02ca16a482f5305e5e2719ded32f11"
+
+[[package]]
 name = "arboard"
 version = "3.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -435,6 +475,12 @@ name = "autocfg"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
+
+[[package]]
+name = "base64"
+version = "0.22.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "72b3254f16251a8381aa12e40e3c4d2f0199f8c6508fbecb9d91f575e0fbb8c6"
 
 [[package]]
 name = "baseview"
@@ -812,6 +858,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fd9ae8fcb3ea71b0b26338b4ffb13006bb175de8fd07921089a906ce7e5e6945"
 dependencies = [
  "cfg-if",
+]
+
+[[package]]
+name = "crossbeam-queue"
+version = "0.3.14"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "03e8bd762f7479489c70ed6c768ddca99d7296857de437a68dcb2a94365b3fae"
+dependencies = [
+ "crossbeam-utils",
 ]
 
 [[package]]
@@ -1898,6 +1953,10 @@ dependencies = [
 name = "kotone-plugin"
 version = "0.1.0"
 dependencies = [
+ "ara2-bridge-companion",
+ "ara2-bridge-core",
+ "ara2-bridge-plugin",
+ "ara2-bridge-sys",
  "baseview",
  "clap-sys",
  "clap-wrapper",

@@ -1,0 +1,82 @@
+diff --git a/ara2-bridge-plugin/src/runtime.rs b/ara2-bridge-plugin/src/runtime.rs
+index cd499fb..08f1a83 100644
+--- a/ara2-bridge-plugin/src/runtime.rs
++++ b/ara2-bridge-plugin/src/runtime.rs
+@@ -19,6 +19,7 @@ pub struct CreateContext {
+     generation: ApiGeneration,
+     object: Option<RawHandle>,
+     realtime_key: Option<u64>,
++    parent_key: Option<u64>,
+ }
+ 
+ impl CreateContext {
+@@ -27,6 +28,7 @@ impl CreateContext {
+             generation,
+             object: None,
+             realtime_key: None,
++            parent_key: None,
+         }
+     }
+ 
+@@ -35,9 +37,15 @@ impl CreateContext {
+             generation,
+             object: Some(handle.into_raw()),
+             realtime_key: Some(realtime_key),
++            parent_key: None,
+         }
+     }
+ 
++    const fn with_parent(mut self, parent_key: u64) -> Self {
++        self.parent_key = Some(parent_key);
++        self
++    }
++
+     /// Returns the negotiated API generation.
+     pub const fn generation(&self) -> ApiGeneration {
+         self.generation
+@@ -52,6 +60,12 @@ impl CreateContext {
+     pub const fn realtime_key(&self) -> Option<u64> {
+         self.realtime_key
+     }
++
++    /// Returns the parent's realtime key: the audio source of an audio modification, the audio
++    /// modification of a playback region (the same value as the parent's own `realtime_key`).
++    pub const fn parent_key(&self) -> Option<u64> {
++        self.parent_key
++    }
+ }
+ 
+ /// Complete required trait set for the safe document-model runtime.
+@@ -607,7 +621,9 @@ impl<P: PluginModel> EditSession<'_, P> {
+             source,
+         })?;
+         let key = self.runtime.modifications.model_ref(handle)?.as_raw() as usize as u64;
+-        let context = CreateContext::object(self.runtime.generation, handle, key);
++        let parent = self.runtime.sources.model_ref(source)?.as_raw() as usize as u64;
++        let context =
++            CreateContext::object(self.runtime.generation, handle, key).with_parent(parent);
+         match self
+             .runtime
+             .delegate
+@@ -663,7 +679,9 @@ impl<P: PluginModel> EditSession<'_, P> {
+             sequence,
+         })?;
+         let key = self.runtime.regions.model_ref(handle)?.as_raw() as usize as u64;
+-        let context = CreateContext::object(self.runtime.generation, handle, key);
++        let parent = self.runtime.modifications.model_ref(modification)?.as_raw() as usize as u64;
++        let context =
++            CreateContext::object(self.runtime.generation, handle, key).with_parent(parent);
+         match self
+             .runtime
+             .delegate
+@@ -895,7 +913,9 @@ impl<P: PluginModel> EditSession<'_, P> {
+             source: source_handle,
+         })?;
+         let key = self.runtime.modifications.model_ref(handle)?.as_raw() as usize as u64;
+-        let context = CreateContext::object(self.runtime.generation, handle, key);
++        let parent = self.runtime.sources.model_ref(source_handle)?.as_raw() as usize as u64;
++        let context =
++            CreateContext::object(self.runtime.generation, handle, key).with_parent(parent);
+         let result = {
+             let (delegate, modifications) =
+                 (&mut self.runtime.delegate, &self.runtime.modifications);

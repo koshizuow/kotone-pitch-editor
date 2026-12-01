@@ -1,0 +1,22 @@
+[package]
+name = "ara2-bridge-companion"
+version = "0.3.0"
+edition = "2021"
+rust-version = "1.82"
+description = "CLAP, VST3, and Audio Unit adapters for ara2-bridge (commit cbee810, CLAP only: see README.md)"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/entrepeneur4lyf/ara2-bridge"
+
+[features]
+default = []
+plugin = ["dep:ara2-bridge-plugin"]
+clap = []
+
+[dependencies]
+ara2-bridge-core = "=0.3.0"
+ara2-bridge-sys = "=0.3.0"
+ara2-bridge-plugin = { version = "=0.3.0", optional = true }
+bitflags = "2.4.0"
+
+[lints.rust]
+unexpected_cfgs = "allow"

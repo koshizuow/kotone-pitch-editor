@@ -1,7 +1,7 @@
 # Kotone (kotone-pitch-editor)
 
 Kotone (琴音) is a pitch editor for recorded vocals: the notes are moved by hand, nothing is tuned automatically. A
-standalone window and a CLAP / VST3 plug-in (capture mode). The P0 prototype below (Python) is frozen.
+standalone window and a CLAP / VST3 plug-in (ARA 2, or capture mode where the DAW has no ARA). The P0 prototype below (Python) is frozen.
 
 ## P0 prototype
 
@@ -64,7 +64,16 @@ The take, its f0 and the edits are kept in the host's project; a loaded project 
 window. The build's `libkotone_plugin.so` / `.dll` is the `.clap` file; the pitch model goes in
 `kotone-models/` beside it (or PE_MODELS). `cargo test -p kotone-plugin` drives it through its C entry;
 `examples/x11_host.rs` opens its window in a bare X11 window (PE_CLAP=FILE.clap loads the built file as a host
-does). Not yet: VST3, ARA, starting the host's transport from the editor.
+does). The same file is a VST3 plug-in (clap-wrapper).
+
+ARA 2 (`plugin/src/ara.rs`): in a DAW with ARA the plug-in reads the track's audio itself, with no capture: bound as
+playback renderer it plays the regions the DAW assigns it in place of the track (for now as they are: the editor is
+not yet connected to ARA). The document model is ara2-bridge's (`third_party/`, see its README); the VST3 gets ARA
+through clap-wrapper. REAPER on Linux uses ARA for VST3 only. Checked with Celemony's ARATestHost
+(`tests/hosts/aratesthost.sh`: all twelve test cases) and in REAPER (`tests/hosts/reaper.sh ara`, then
+`tests/hosts/check_ara.py`: two regions, one trimmed and moved, equal to the take sample for sample). Not yet: edits
+in ARA mode (kept per audio modification in the ARA archive), time stretching, starting the host's transport from the
+editor.
 
 `app/` (crate `kotone`): the native window (egui / eframe), look C. `./run.sh TAKE.wav`. Tools 1 pitch,
 2 vibrato, 3 drift, 4 gain, 5 scissors, 6 push (a Gaussian push on the pitch; [ ] its width); X cut (Shift+X at the playhead), J join, R reset, arrows, Ctrl+Z, Space,

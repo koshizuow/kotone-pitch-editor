@@ -1,3 +1,7 @@
 [workspace]
 members = ["core", "track", "cli", "app", "plugin"]
 resolver = "2"
+
+[patch.crates-io]
+ara2-bridge-plugin = { path = "third_party/ara2-bridge-plugin" }
+ara2-bridge-companion = { path = "third_party/ara2-bridge-companion" }

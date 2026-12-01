@@ -2,7 +2,7 @@
 name = "kotone-plugin"
 version = "0.1.0"
 edition = "2021"
-description = "Kotone as a CLAP plug-in (capture mode: the take is recorded from the track as the host plays)"
+description = "Kotone as a CLAP plug-in: ARA 2 where the DAW has it (the track read directly), else capture mode (the take recorded from the track as the DAW plays)"
 
 [lib]
 crate-type = ["cdylib", "rlib"]
@@ -16,6 +16,10 @@ egui-baseview = { version = "0.9.0", features = ["opengl"] }
 baseview = "0.4.2"
 raw-window-handle = "0.6"
 egui_glow = "0.37.0"
+ara2-bridge-sys = "=0.3.0"
+ara2-bridge-core = "=0.3.0"
+ara2-bridge-plugin = "=0.3.0"
+ara2-bridge-companion = { version = "=0.3.0", features = ["clap", "plugin"] }
 clap-wrapper = { version = "0.18.0", default-features = false, features = ["vst3", "parallel"] }
 
 [dev-dependencies]
