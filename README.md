@@ -2,6 +2,7 @@
 
 Kotone (琴音) is a pitch editor for recorded vocals: the notes are moved by hand, nothing is tuned automatically. A
 standalone window and a CLAP / VST3 plug-in (ARA 2, or capture mode where the DAW has no ARA). The P0 prototype below (Python) is frozen.
+Licensed under the Apache License 2.0 (`LICENSE`); `third_party/` keeps its own licenses.
 
 ## P0 prototype
 
