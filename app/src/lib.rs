@@ -313,7 +313,7 @@ fn cache_name(name: &str, x: &[f64], rate: u32) -> String {
 
 /// a take's f0 (given, or from the cache, or tracked now and cached), notes' pitch and level
 fn analyse(name: &str, x: Vec<f64>, rate: u32, models: &str, f0: Option<Vec<f64>>) -> Result<Take, String> {
-    let cache = app_dir(true);
+    let cache = std::env::var_os("PE_CACHE").map(std::path::PathBuf::from).unwrap_or_else(|| app_dir(true));
     let _ = std::fs::create_dir_all(&cache);
     let file = cache.join(cache_name(name, &x, rate));
     let read = || std::fs::read(&file).ok().map(|b| b.chunks_exact(8).map(|c| f64::from_le_bytes(c.try_into().unwrap())).collect::<Vec<f64>>());
@@ -1468,7 +1468,7 @@ mod tests {
         std::fs::create_dir_all(&cache).unwrap();
         let xs: Vec<f64> = x.iter().map(|v| *v as f64).collect();
         std::fs::write(cache.join(cache_name("made", &xs, rate)), f0.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
-        std::env::set_var("XDG_CACHE_HOME", dir.join("cache"));
+        std::env::set_var("PE_CACHE", &cache);
         path.to_string_lossy().into()
     }
 
