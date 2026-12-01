@@ -10,7 +10,8 @@
 use kotone::{audio, App, Output, Source};
 use std::sync::Arc;
 
-/// the first folder with the model: `kotone-models` or `models` beside the program, then the user's data folder
+/// the first folder with the model: `kotone-models` or `models` beside the program, then the user's data folder (also
+/// when none has it: where the install notes put it)
 fn models_dir() -> String {
     let env = |k: &str| std::env::var_os(k).map(std::path::PathBuf::from);
     let mut tries: Vec<std::path::PathBuf> = Vec::new();
@@ -22,7 +23,7 @@ fn models_dir() -> String {
     if let Some(d) = data {
         tries.push(d.join("kotone").join("models"));
     }
-    tries.iter().find(|d| d.join("rmvpe.ncnn.param").exists()).or(tries.first()).map(|d| d.to_string_lossy().into_owned()).unwrap_or_else(|| "models".into())
+    tries.iter().find(|d| d.join("rmvpe.ncnn.param").exists()).or(tries.last()).map(|d| d.to_string_lossy().into_owned()).unwrap_or_else(|| "models".into())
 }
 
 /// the system's default output through cpal

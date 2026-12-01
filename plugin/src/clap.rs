@@ -664,27 +664,53 @@ static PLUGIN_PATH: Mutex<String> = Mutex::new(String::new());
 
 /// the pitch model's folder: PE_MODELS; else the first with the model of: `kotone-models` beside the plug-in
 /// file, beside the .vst3 bundle the file is in, and the user's data folder (~/.local/share/kotone/models,
-/// %LOCALAPPDATA%\kotone\models)
+/// %LOCALAPPDATA%\kotone\models; also when none has it)
 fn models_dir() -> String {
     if let Ok(m) = std::env::var("PE_MODELS") {
         return m;
     }
     let file = std::path::PathBuf::from(PLUGIN_PATH.lock().unwrap().clone());
-    let mut tries: Vec<std::path::PathBuf> = Vec::new();
-    if let Some(d) = file.parent() {
-        tries.push(d.join("kotone-models"));
-    }
-    if let Some(bundle) = file.ancestors().find(|a| a.extension().is_some_and(|e| e.eq_ignore_ascii_case("vst3"))) {
-        if let Some(d) = bundle.parent() {
-            tries.push(d.join("kotone-models"));
-        }
-    }
+    let mut tries = beside_plugin(&file);
     let env = |k: &str| std::env::var_os(k).map(std::path::PathBuf::from);
     let data = if cfg!(windows) { env("LOCALAPPDATA") } else { env("XDG_DATA_HOME").or_else(|| env("HOME").map(|h| h.join(".local/share"))) };
     if let Some(d) = data {
         tries.push(d.join("kotone").join("models"));
     }
-    tries.iter().find(|d| d.join("rmvpe.ncnn.param").exists()).or(tries.first()).map(|d| d.to_string_lossy().into_owned()).unwrap_or_default()
+    // none has it: the user's data folder, where the install notes put it (named in the error the editor shows)
+    tries.iter().find(|d| d.join("rmvpe.ncnn.param").exists()).or(tries.last()).map(|d| d.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+/// `kotone-models` beside the plug-in file, then beside the .vst3 bundle it is in (the outermost `.vst3`: on Windows
+/// the binary inside the bundle is named `.vst3` too)
+fn beside_plugin(file: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut tries = Vec::new();
+    if let Some(d) = file.parent() {
+        tries.push(d.join("kotone-models"));
+    }
+    if let Some(bundle) = file.ancestors().filter(|a| a.extension().is_some_and(|e| e.eq_ignore_ascii_case("vst3"))).last() {
+        if let Some(d) = bundle.parent() {
+            tries.push(d.join("kotone-models"));
+        }
+    }
+    tries
+}
+
+#[cfg(test)]
+mod model_dir_tests {
+    use std::path::PathBuf;
+
+    /// the bundle's folder, not the binary's, also where the binary is named `.vst3` (Windows)
+    #[test]
+    fn the_models_are_looked_for_beside_the_bundle() {
+        let p = |s: &str| PathBuf::from(s);
+        for (file, contents) in [
+            ("/v/Kotone.vst3/Contents/x86_64-win/Kotone.vst3", "/v/Kotone.vst3/Contents/x86_64-win"),
+            ("/v/Kotone.vst3/Contents/x86_64-linux/Kotone.so", "/v/Kotone.vst3/Contents/x86_64-linux"),
+        ] {
+            assert_eq!(super::beside_plugin(&p(file)), vec![p(contents).join("kotone-models"), p("/v/kotone-models")]);
+        }
+        assert_eq!(super::beside_plugin(&p("/c/kotone.clap")), vec![p("/c/kotone-models")]);
+    }
 }
 
 unsafe extern "C" fn entry_init(path: *const c_char) -> bool {
