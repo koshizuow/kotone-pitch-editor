@@ -12,12 +12,12 @@ use ara2_bridge_companion::clap::sys::ClapPlugin;
 use ara2_bridge_companion::clap::{clap_ara_get_extension, ClapAraEntry, ClapAraPluginAdapter};
 use ara2_bridge_companion::{CompanionFactory, CompanionProcessorBinding, CompanionRoles};
 use ara2_bridge_core::{
-    ApiGeneration, AraError, AudioModificationProperties, FilterSelection, RestoreFilter, StoreFilter, AudioSourceProperties, DocumentProperties,
+    ApiGeneration, AraError, ContentUpdateScopes, AudioModificationProperties, FilterSelection, RestoreFilter, StoreFilter, AudioSourceProperties, DocumentProperties,
     MusicalContextProperties, PlaybackRegionProperties, RegionSequenceProperties,
 };
 use ara2_bridge_plugin::{
     AudioModifications, AudioSources, CreateContext, DocumentLifecycle, Factory, FactoryBuilder, HostContentScope,
-    MusicalContexts, PartialPersistence, Persistence, PlaybackRegions, PluginBuilder, RegionSequences,
+    MusicalContexts, PartialPersistence, Persistence, PlaybackRegions, PluginBuilder, RegionSequences, UpdateEmitter, UpdateOrigin,
 };
 use ara2_bridge_sys::*;
 use std::collections::HashMap;
@@ -53,6 +53,8 @@ struct Modification {
     gen: u64,
     /// the document it belongs to (several projects can be open in one DAW)
     doc: usize,
+    /// how the DAW is told its content changed: the document's update queue and the modification's handle there
+    notify: Option<(UpdateEmitter, ara2_bridge_core::RawHandle)>,
 }
 
 #[derive(Clone, Copy)]
@@ -142,6 +144,7 @@ struct DocShared {
 pub struct Doc {
     generation: ApiGeneration,
     shared: Arc<Mutex<DocShared>>,
+    updates: Option<UpdateEmitter>,
 }
 
 impl Doc {
@@ -260,7 +263,7 @@ impl AudioModifications for Doc {
         // edits read from an archive before this modification existed
         let (project, f0) = take_pending(&mut self.shared.lock().unwrap().pending, &persistent).unwrap_or_default();
         crate::gui::log(&format!("ara: modification {k:#x} {persistent:?} of {source:#x} in document {:x}, edits from an archive: {}", self.id(), !project.is_empty()));
-        model().mods.insert(k, Modification { source, persistent, project, f0, render: None, gen: 0, doc: self.id() });
+        model().mods.insert(k, Modification { source, persistent, project, f0, render: None, gen: 0, doc: self.id(), notify: self.updates.clone().zip(context.object_handle()) });
         self.keep(k);
         render_pending();
         Ok(k)
@@ -542,7 +545,28 @@ pub fn edited(k: u64, project: &str, f0: &[f64]) {
         if md.f0.len() != f0.len() {
             md.f0 = f0.to_vec();
         }
+        tell_host(md);
     }
+}
+
+/// the DAW told (at its next notifyModelUpdates) that a modification's content changed: its sound, and the edits
+/// it keeps in its archive (what a DAW's undo goes back through)
+fn tell_host(md: &Modification) {
+    if let Some((e, h)) = &md.notify {
+        let r = e.mark_modification(*h, None, ContentUpdateScopes::TIMING_REMAINS_UNCHANGED, UpdateOrigin::Application);
+        crate::gui::log(&format!("ara: content change queued: {r:?}"));
+    }
+}
+
+/// tests (PE_ARA_TEST_EDIT): edits set from outside the editor, rendered here, as if the user had made them
+pub fn test_edit(k: u64, project: &str, f0: &[f64]) {
+    if let Some(md) = model().mods.get_mut(&k) {
+        (md.project, md.f0, md.render) = (project.to_string(), f0.to_vec(), None);
+        md.gen += 1;
+        tell_host(md);
+    }
+    render_pending();
+    changed();
 }
 
 /// the editor's render, played from now on wherever the modification's regions play
@@ -589,7 +613,9 @@ fn published() -> Option<&'static Published> {
                 .generations(ApiGeneration::V2Final, ApiGeneration::V23Final)
                 .document_controller(|| {
                     let shared = Arc::new(Mutex::new(DocShared::default()));
-                    PluginBuilder::new(Doc { generation: ApiGeneration::V2Final, shared: shared.clone() }).partial_persistence(Archive { shared }).build()
+                    let mut b = PluginBuilder::new(Doc { generation: ApiGeneration::V2Final, shared: shared.clone(), updates: None });
+                    b.model_mut().updates = Some(b.update_emitter());
+                    b.partial_persistence(Archive { shared }).build()
                 })
                 .build();
             let factory: &'static Factory = match built {
@@ -917,7 +943,7 @@ mod tests {
             let mut m = model();
             for (s, md, doc, name) in [(0xa1, 0xa2, doc_a, "a.wav"), (0xb1, 0xb2, doc_b, "b.wav")] {
                 m.sources.insert(s, Source { name: name.into(), rate: 48000.0, channels: 1, len: 0, samples: None });
-                m.mods.insert(md, Modification { source: s, persistent: name.into(), project: String::new(), f0: vec![], render: None, gen: 0, doc });
+                m.mods.insert(md, Modification { source: s, persistent: name.into(), project: String::new(), f0: vec![], render: None, gen: 0, doc, notify: None });
             }
             m.regions.insert(0xa3, Region { modification: 0xa2, start_mod: 0.0, dur_mod: 1.0, start_play: 0.0, dur_play: 1.0 });
         }

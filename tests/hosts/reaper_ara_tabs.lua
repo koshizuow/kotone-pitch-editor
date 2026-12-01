@@ -27,6 +27,6 @@ local function step()
   if t < 6 then reaper.defer(step) return end
   log("done")
   -- (the projects were never saved: quitting would ask; reaper.sh ends REAPER when the done file is there)
-  local f = io.open(dir .. "out/tabs.done", "w"); f:close()
+  local f = io.open(dir .. "out/ara_tabs.done", "w"); f:close()
 end
 reaper.defer(step)

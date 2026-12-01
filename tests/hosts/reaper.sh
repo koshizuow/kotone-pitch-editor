@@ -13,17 +13,23 @@
 #   check_ara.py DIR/take.wav DIR/out/ara_edited.wav EXPECTED.f32 (make_state's).
 # ara_tabs: two project tabs (DIR/take.wav and take2.wav in one, take3.wav in the other: copies of the take), the first
 #   tab's Kotone window open: out/plugin.log's "ara: menu" line must list take.wav and take2.wav only. REAPER is ended
-#   at out/tabs.done (the projects are not saved).
+#   at out/ara_tabs.done (the projects are not saved).
+# ara_undo: as ara, the Kotone window open, PE_ARA_TEST_EDIT=STATE applied by the plug-in as if edited there; rendered
+#   edited, after REAPER's undo and after its redo (out/u_edited.wav, u_undone.wav, u_redone.wav); ended at
+#   out/ara_undo.done. Measured with REAPER 7.54: all three equal make_state's render. REAPER's undo point ("Edit FX
+#   parameter") holds no ARA data: it keeps minimal undo states for ARA plug-ins (checked and greyed in the FX
+#   window's compatibility settings) and asks for no archive on undo, content change notified or not. Edits are
+#   undone in Kotone's own window, as Celemony advises for Melodyne in REAPER.
 set -e
 D=${PE_TEST_DIR:?}; RP=${REAPER_DIR:?}; here=$(dirname "$(realpath "$0")")
-mkdir -p "$D/cfg" "$D/out"; rm -f "$D/out/tabs.done"; [ -f "$D/cfg/reaper.ini" ] || printf '[REAPER]\n' > "$D/cfg/reaper.ini"
+mkdir -p "$D/cfg" "$D/out"; rm -f "$D/out/$1.done"; [ -f "$D/cfg/reaper.ini" ] || printf '[REAPER]\n' > "$D/cfg/reaper.ini"
 export PE_LOG="$D/out/plugin.log" PE_SHOT="$D/out/gl"
 "$RP/reaper" -cfgfile "$D/cfg/reaper.ini" -nosplash -new "$here/reaper_$1.lua" > "$D/out/reaper.stdout" 2>&1 &
 pid=$!
 for i in $(seq 1 600); do
   [ -f "$D/out/ready" ] && [ ! -f "$D/out/shots_done" ] && touch "$D/out/shots_done"
   kill -0 $pid 2>/dev/null || break
-  [ -f "$D/out/tabs.done" ] && break
+  [ -f "$D/out/$1.done" ] && break
   sleep 0.5
 done
 kill $pid 2>/dev/null || true
