@@ -4,7 +4,8 @@
 //!
 //!     cargo run -p pitch-editor-plugin --example x11_host -- TAKE.wav F0.f64 OUT.png [SECONDS]
 //! (on a virtual screen: xvfb-run -a -s "-screen 0 1280x800x24" …; PE_MODELS as for the plug-in;
-//! PE_CLAP=FILE.clap loads that file as a host does, instead of the plug-in built into this program)
+//! PE_CLAP=FILE.clap loads that file as a host does, instead of the plug-in built into this program;
+//! PE_HOST_SCALE=1.75 gives the window that scale before it opens, PE_HOST_SCALE_LATE=1.75 after)
 use clap_sys::ext::gui::*;
 use clap_sys::ext::state::*;
 use clap_sys::factory::plugin_factory::*;
@@ -56,7 +57,7 @@ fn main() {
     let (conn, n) = x11rb::connect(None).expect("an X display");
     let screen = &conn.setup().roots[n];
     let win = conn.generate_id().unwrap();
-    conn.create_window(x11rb::COPY_DEPTH_FROM_PARENT, win, screen.root, 0, 0, 1200, 700, 0, WindowClass::INPUT_OUTPUT, 0, &CreateWindowAux::new().background_pixel(screen.black_pixel)).unwrap();
+    conn.create_window(x11rb::COPY_DEPTH_FROM_PARENT, win, screen.root, 0, 0, 2200, 1300, 0, WindowClass::INPUT_OUTPUT, 0, &CreateWindowAux::new().background_pixel(screen.black_pixel)).unwrap();
     conn.map_window(win).unwrap();
     conn.flush().unwrap();
 
@@ -92,10 +93,24 @@ fn main() {
         let gui = &*(((*p).get_extension.unwrap())(p, CLAP_EXT_GUI.as_ptr()) as *const clap_plugin_gui);
         assert!((gui.is_api_supported.unwrap())(p, CLAP_WINDOW_API_X11.as_ptr(), false));
         assert!((gui.create.unwrap())(p, CLAP_WINDOW_API_X11.as_ptr(), false));
-        assert!((gui.set_size.unwrap())(p, 1200, 700));
+        let scale = |k: &str| std::env::var(k).ok().and_then(|v| v.parse::<f64>().ok());
+        if let Some(s) = scale("PE_HOST_SCALE") {
+            assert!((gui.set_scale.unwrap())(p, s));
+        }
+        let (mut gw, mut gh) = (0u32, 0u32);
+        assert!((gui.get_size.unwrap())(p, &mut gw, &mut gh));
+        println!("size asked for {gw} x {gh}");
+        assert!((gui.set_size.unwrap())(p, gw, gh));
         let w = clap_window { api: CLAP_WINDOW_API_X11.as_ptr(), specific: clap_window_handle { x11: win as _ } };
         assert!((gui.set_parent.unwrap())(p, &w), "set_parent");
         assert!((gui.show.unwrap())(p), "show");
+        if let Some(s) = scale("PE_HOST_SCALE_LATE") {
+            assert!((gui.set_scale.unwrap())(p, s));
+            let (mut gw, mut gh) = (0u32, 0u32);
+            assert!((gui.get_size.unwrap())(p, &mut gw, &mut gh));
+            println!("after the late scale: {gw} x {gh}");
+            assert!((gui.set_size.unwrap())(p, gw, gh));
+        }
         let t0 = std::time::Instant::now();
         while t0.elapsed().as_secs_f64() < seconds {
             if CALLBACK.swap(false, Ordering::Relaxed) {

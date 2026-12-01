@@ -9,7 +9,7 @@ use clap_sys::plugin::clap_plugin;
 use pitch_editor::{App, OnChange, Output, Source};
 use raw_window_handle::{HandleError, HasWindowHandle, RawWindowHandle, WindowHandle};
 use std::ffi::{c_char, CStr};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
 const DEFAULT: (u32, u32) = (1200, 700);
@@ -33,10 +33,30 @@ const API: &CStr = CLAP_WINDOW_API_WIN32;
 #[cfg(target_os = "macos")]
 const API: &CStr = CLAP_WINDOW_API_COCOA;
 
-/// An open window
+/// An open window. CLAP's sizes are the screen's pixels (Windows, X11): the editor's own size times the host's scale
+/// (set_scale: 1.75 on a Windows screen at 175 %; none: 1)
 pub struct Gui {
     window: Option<baseview::Window>,
-    size: (u32, u32),
+    /// the editor's size at scale 1
+    logical: (f64, f64),
+    /// the host's scale (f64 bits; 0: none given), shared with the editor, which zooms by it
+    scale: Arc<AtomicU64>,
+    /// a scale given to an open window, not yet zoomed to: the editor's zoom resizes the window by it, so a size
+    /// the host sets meanwhile is kept but not applied (applied too, the window would grow twice)
+    pending: Arc<AtomicBool>,
+}
+
+impl Gui {
+    fn scale(&self) -> f64 {
+        let s = f64::from_bits(self.scale.load(Ordering::Relaxed));
+        if s > 0.0 { s } else { 1.0 }
+    }
+
+    /// the size in the screen's pixels
+    fn physical(&self) -> (u32, u32) {
+        let s = self.scale();
+        ((self.logical.0 * s).round() as u32, (self.logical.1 * s).round() as u32)
+    }
 }
 
 impl Gui {
@@ -89,6 +109,9 @@ struct Editor {
     app: Option<NotSent>,
     gen: u64,
     ctx: Option<egui::Context>,
+    /// the host's scale and whether a change of it waits for this zoom (see Gui)
+    scale: Arc<AtomicU64>,
+    pending: Arc<AtomicBool>,
 }
 
 impl Editor {
@@ -120,6 +143,18 @@ impl egui_baseview::App for Editor {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut egui_baseview::Frame) {
         let ctx = ui.ctx().clone();
         self.frames += 1;
+        // the host's scale: what the system's own scale (baseview's) does not already give, as egui's zoom (a zoom
+        // changed here resizes the window by as much, which is what the host asked for)
+        let s = f64::from_bits(self.scale.load(Ordering::Relaxed));
+        if s > 0.0 {
+            let native = ctx.native_pixels_per_point().unwrap_or(1.0);
+            let z = (s as f32 / native).max(0.25);
+            if (ctx.zoom_factor() - z).abs() > 0.01 {
+                log(&format!("zoom {} -> {z} (host scale {s}, system {native})", ctx.zoom_factor()));
+                ctx.set_zoom_factor(z);
+            }
+            self.pending.store(false, Ordering::Relaxed);
+        }
         if self.frames == 90 {
             if let Some(base) = std::env::var_os("PE_SHOT") {
                 // one file per instance: PE_SHOT-<instance>.raw
@@ -252,7 +287,7 @@ unsafe extern "C" fn create(p: *const clap_plugin, api: *const c_char, floating:
         return false;
     }
     let (gui, _) = gui_of(p);
-    *gui = Some(Gui { window: None, size: DEFAULT });
+    *gui = Some(Gui { window: None, logical: (DEFAULT.0 as f64, DEFAULT.1 as f64), scale: Arc::new(AtomicU64::new(0)), pending: Arc::new(AtomicBool::new(false)) });
     log(&format!("create {:?} floating {floating}", CStr::from_ptr(api)));
     true
 }
@@ -264,15 +299,25 @@ unsafe extern "C" fn destroy(p: *const clap_plugin) {
     }
 }
 
-unsafe extern "C" fn set_scale(_: *const clap_plugin, scale: f64) -> bool {
+unsafe extern "C" fn set_scale(p: *const clap_plugin, scale: f64) -> bool {
     log(&format!("set_scale {scale}"));
-    // (baseview reads the system's scale)
-    false
+    let (gui, _) = gui_of(p);
+    let Some(g) = gui.as_mut() else { return false };
+    if !(0.25..=8.0).contains(&scale) {
+        return false;
+    }
+    let was = g.scale();
+    g.scale.store(scale.to_bits(), Ordering::Relaxed);
+    // an open window: the editor zooms on its next frame, which resizes it
+    if g.window.is_some() && (was - scale).abs() > 1e-6 {
+        g.pending.store(true, Ordering::Relaxed);
+    }
+    true
 }
 
 unsafe extern "C" fn get_size(p: *const clap_plugin, w: *mut u32, h: *mut u32) -> bool {
     let (gui, _) = gui_of(p);
-    let (a, b) = gui.as_ref().map_or(DEFAULT, |g| g.size);
+    let (a, b) = gui.as_ref().map_or(DEFAULT, |g| g.physical());
     (*w, *h) = (a, b);
     log(&format!("get_size {a}x{b}"));
     true
@@ -287,8 +332,10 @@ unsafe extern "C" fn get_resize_hints(_: *const clap_plugin, hints: *mut clap_gu
     true
 }
 
-unsafe extern "C" fn adjust_size(_: *const clap_plugin, w: *mut u32, h: *mut u32) -> bool {
-    (*w, *h) = ((*w).max(MIN.0), (*h).max(MIN.1));
+unsafe extern "C" fn adjust_size(p: *const clap_plugin, w: *mut u32, h: *mut u32) -> bool {
+    let (gui, _) = gui_of(p);
+    let s = gui.as_ref().map_or(1.0, |g| g.scale());
+    (*w, *h) = ((*w).max((MIN.0 as f64 * s) as u32), (*h).max((MIN.1 as f64 * s) as u32));
     true
 }
 
@@ -296,9 +343,11 @@ unsafe extern "C" fn set_size(p: *const clap_plugin, w: u32, h: u32) -> bool {
     let (gui, _) = gui_of(p);
     log(&format!("set_size {w}x{h}"));
     let Some(g) = gui.as_mut() else { return false };
-    g.size = (w.max(MIN.0), h.max(MIN.1));
-    if let Some(win) = &g.window {
-        let _ = win.resize(PhysicalSize::new(g.size.0, g.size.1));
+    let s = g.scale();
+    g.logical = ((w as f64 / s).max(MIN.0 as f64), (h as f64 / s).max(MIN.1 as f64));
+    let (pw, ph) = g.physical();
+    if let (Some(win), false) = (&g.window, g.pending.load(Ordering::Relaxed)) {
+        let _ = win.resize(PhysicalSize::new(pw, ph));
     }
     true
 }
@@ -307,11 +356,13 @@ unsafe extern "C" fn set_parent(p: *const clap_plugin, window: *const clap_windo
     let (gui, inner) = gui_of(p);
     let (Some(g), Some(raw)) = (gui.as_mut(), window.as_ref().and_then(parent_of)) else { return false };
     let parent = Parent(raw);
-    let settings = egui_baseview::EguiWindowSettings::new().with_title("Pitch Editor").with_size(PhysicalSize::new(g.size.0, g.size.1)).with_resizable(true).with_parent(&parent);
+    let (pw, ph) = g.physical();
+    // (zoomed by the host's scale from the start, the system's scale taken as 1: corrected on the first frame if not)
+    let settings = egui_baseview::EguiWindowSettings::new().with_title("Pitch Editor").with_size(PhysicalSize::new(pw, ph)).with_resizable(true).with_parent(&parent).with_zoom_factor(g.scale() as f32);
     let host = baseview::host::Host::new().with_main_thread(Caller(inner.host));
-    let editor = Editor { frames: 0, inner, app: None, gen: u64::MAX, ctx: None };
+    let editor = Editor { frames: 0, inner, app: None, gen: u64::MAX, ctx: None, scale: g.scale.clone(), pending: g.pending.clone() };
     let r = egui_baseview::EguiWindow::create_with_host(settings, editor, Some(host));
-    log(&format!("set_parent {raw:?} size {:?}: {:?}", g.size, r.as_ref().map(|w| w.size())));
+    log(&format!("set_parent {raw:?} size {pw}x{ph} scale {}: {:?}", g.scale(), r.as_ref().map(|w| w.size())));
     match r {
         Ok(w) => {
             g.window = Some(w);
