@@ -5,7 +5,7 @@
 //! MODEL_DIR (or PE_MODELS; else `models` beside the program) holds rmvpe.ncnn.param / .bin.
 //! PE_SHOT=FILE: once the take shows, the window's pixels to FILE (a line `PE1 w h`, then RGBA) and quit;
 //! PE_DEMO=SECONDS: the note there up a semitone and selected (both for the tests).
-use pitch_editor::{audio, App, Output};
+use pitch_editor::{audio, App, Output, Source};
 use std::sync::Arc;
 
 /// the system's default output through cpal
@@ -45,6 +45,6 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "pitch-editor",
         opt,
-        Box::new(move |cc| Ok(Box::new(App::new(&cc.egui_ctx, path, models, Box::new(|| audio::Player::new().map(|p| Box::new(Device(p)) as Box<dyn Output>)))))),
+        Box::new(move |cc| Ok(Box::new(App::new(&cc.egui_ctx, Source::File(path), models, Box::new(|| audio::Player::new().map(|p| Box::new(Device(p)) as Box<dyn Output>)), None)))),
     )
 }

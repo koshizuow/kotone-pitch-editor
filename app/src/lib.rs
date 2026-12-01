@@ -28,6 +28,50 @@ pub trait Output {
 
 /// opens the output the first time the editor needs it
 pub type OpenOutput = Box<dyn Fn() -> Result<Box<dyn Output>, String>>;
+
+/// told the project (as JSON) and the take's f0 whenever the edits change (a plug-in keeps them in the host's project)
+pub type OnChange = Box<dyn FnMut(&str, &[f64])>;
+
+/// What the editor opens
+pub enum Source {
+    /// a WAV file; the project is saved beside it (TAKE.wav.pe.json)
+    File(String),
+    /// audio handed over (a plug-in's take), with its f0 and project when known from before
+    Audio { name: String, x: Vec<f64>, rate: u32, f0: Option<Vec<f64>>, project: Option<String> },
+}
+
+/// a project's notes, bumps and key from its JSON, for a take of `frames` frames
+fn parse_project(text: &str, frames: usize) -> Option<(Vec<Note>, Vec<Bump>, Option<Scale>)> {
+    let v = serde_json::from_str::<serde_json::Value>(text).ok()?;
+    let num = |o: &serde_json::Value, k: &str| o[k].as_f64();
+    let notes: Vec<Note> = v["notes"]
+        .as_array()?
+        .iter()
+        .filter_map(|o| Some(Note { a: o["a"].as_u64()? as usize, b: o["b"].as_u64()? as usize, pitch: num(o, "pitch")?, shift: num(o, "shift")?, modulation: num(o, "mod")?, drift: num(o, "drift")?, gain: num(o, "gain")? }))
+        .collect();
+    if notes.is_empty() || !notes.iter().all(|x| x.a < x.b && x.b <= frames) {
+        return None;
+    }
+    let bumps = v["bumps"].as_array().map(|a| a.iter().filter_map(|o| Some(Bump { at: num(o, "at")?, sigma: num(o, "sigma")?, cents: num(o, "cents")? })).collect()).unwrap_or_default();
+    Some((notes, bumps, v["scale"].as_str().and_then(Scale::parse)))
+}
+
+/// a project as JSON
+fn project_json(notes: &[Note], bumps: &[Bump], scale: Option<Scale>) -> String {
+    let notes: Vec<String> = notes.iter().map(|n| format!("{{\"a\":{},\"b\":{},\"pitch\":{},\"shift\":{},\"mod\":{},\"drift\":{},\"gain\":{}}}", n.a, n.b, n.pitch, n.shift, n.modulation, n.drift, n.gain)).collect();
+    let bumps: Vec<String> = bumps.iter().map(|b| format!("{{\"at\":{},\"sigma\":{},\"cents\":{}}}", b.at, b.sigma, b.cents)).collect();
+    let scale = scale.map_or("null".to_string(), |k| format!("\"{}\"", k.name()));
+    format!("{{\"version\":1,\"scale\":{scale},\"notes\":[\n{}\n],\"bumps\":[{}]}}\n", notes.join(",\n"), bumps.join(","))
+}
+
+/// A take rendered with a saved project, without a window (a plug-in opening the host's project): None when the
+/// project does not read or does not fit the take
+pub fn render_project(x: &[f32], rate: u32, f0: &[f64], project: &str) -> Option<Vec<f32>> {
+    let (notes, bumps, _) = parse_project(project, f0.len())?;
+    let x: Vec<f64> = x.iter().map(|v| *v as f64).collect();
+    let (out, _) = pitch_core::render::render(&x, rate, f0, &to_midi(f0), &notes, &bumps);
+    Some(out.iter().map(|v| *v as f32).collect())
+}
 use pitch_core::*;
 use std::collections::BTreeSet;
 use std::sync::mpsc;
@@ -162,6 +206,9 @@ pub struct App {
     /// the take's path (the project is saved beside it) and whether there are unsaved edits
     path: String,
     dirty: bool,
+    /// a project handed over with the audio, put in place once the take is analysed
+    saved: Option<String>,
+    on_change: Option<OnChange>,
     /// where the roll's note area was drawn last (the tests aim the mouse with it)
     area: Rect,
     playhead: f64,
@@ -233,14 +280,30 @@ fn settings_file() -> std::path::PathBuf {
 /// the take read and analysed (the f0 from the cache when this take was analysed before)
 fn load(path: String, models: String) -> Result<Take, String> {
     let (x, rate) = read_wav(&path)?;
+    let stem = std::path::Path::new(&path).file_stem().unwrap_or_default().to_string_lossy().into_owned();
+    analyse(&stem, x, rate, &models, None)
+}
+
+/// the f0 cache's file for a take: its name, length and rate, and a hash of a sample of it (two captures of the same
+/// length are told apart)
+fn cache_name(name: &str, x: &[f64], rate: u32) -> String {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for v in x.iter().step_by(97) {
+        h = (h ^ (*v as f32).to_bits() as u64).wrapping_mul(0x100000001b3);
+    }
+    format!("{}-{}-{rate}-{h:016x}.f64", name.replace([' ', '/', '\\'], "_"), x.len())
+}
+
+/// a take's f0 (given, or from the cache, or tracked now and cached), notes' pitch and level
+fn analyse(name: &str, x: Vec<f64>, rate: u32, models: &str, f0: Option<Vec<f64>>) -> Result<Take, String> {
     let cache = app_dir(true);
     let _ = std::fs::create_dir_all(&cache);
-    let key = format!("{}-{}-{rate}.f64", std::path::Path::new(&path).file_stem().unwrap_or_default().to_string_lossy().replace(' ', "_"), x.len());
-    let file = cache.join(key);
-    let f0: Vec<f64> = match std::fs::read(&file) {
-        Ok(b) => b.chunks_exact(8).map(|c| f64::from_le_bytes(c.try_into().unwrap())).collect(),
-        Err(_) => {
-            let tr = pitch_track::Tracker::load(std::path::Path::new(&models), 4)?;
+    let file = cache.join(cache_name(name, &x, rate));
+    let read = || std::fs::read(&file).ok().map(|b| b.chunks_exact(8).map(|c| f64::from_le_bytes(c.try_into().unwrap())).collect::<Vec<f64>>());
+    let f0: Vec<f64> = match f0.filter(|f| !f.is_empty()).or_else(read) {
+        Some(f) => f,
+        None => {
+            let tr = pitch_track::Tracker::load(std::path::Path::new(models), 4)?;
             let mono: Vec<f32> = x.iter().map(|v| *v as f32).collect();
             let f = tr.f0(&mono, rate)?;
             let _ = std::fs::write(&file, f.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>());
@@ -263,7 +326,7 @@ fn load(path: String, models: String) -> Result<Take, String> {
 }
 
 impl App {
-    pub fn new(ctx: &egui::Context, path: String, models: String, open_output: OpenOutput) -> App {
+    pub fn new(ctx: &egui::Context, source: Source, models: String, open_output: OpenOutput, on_change: Option<OnChange>) -> App {
         // a font with the Chinese glyphs, from the system
         let mut fonts = egui::FontDefinitions::default();
         for (p, index) in [("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", 3), ("/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc", 3), ("C:\\Windows\\Fonts\\msjh.ttc", 0)] {
@@ -285,13 +348,22 @@ impl App {
         v.selection.stroke = Stroke::new(1.0, ACCENT);
         ctx.set_visuals(v);
         let (tx, rx) = mpsc::channel();
-        let (p, ctx) = (path.clone(), ctx.clone());
+        let (path, name, saved) = match &source {
+            Source::File(p) => (p.clone(), std::path::Path::new(p).file_name().unwrap_or_default().to_string_lossy().into_owned(), None),
+            Source::Audio { name, project, .. } => (String::new(), name.clone(), project.clone()),
+        };
+        let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let _ = tx.send(load(p, models));
+            let _ = tx.send(match source {
+                Source::File(p) => load(p, models),
+                Source::Audio { name, x, rate, f0, .. } => analyse(&name, x, rate, &models, f0),
+            });
             ctx.request_repaint();
         });
         App {
-            name: std::path::Path::new(&path).file_name().unwrap_or_default().to_string_lossy().into(),
+            saved,
+            on_change,
+            name,
             take: None,
             loading: Some(rx),
             notes: Vec::new(),
@@ -332,6 +404,7 @@ impl App {
 
     /// the notes and bumps to the renderer (it works on the latest it has; playback keeps the last render meanwhile)
     fn render(&mut self) {
+        self.report();
         if let Some(r) = &mut self.renderer {
             r.gen += 1;
             let _ = r.tx.send((r.gen, self.notes.clone(), self.bumps.clone()));
@@ -396,13 +469,12 @@ impl App {
         format!("{}.pe.json", self.path)
     }
 
-    /// the notes and bumps as JSON beside the take (TAKE.wav.pe.json)
+    /// the notes and bumps as JSON beside the take (TAKE.wav.pe.json); a plug-in's take is kept by the host
     fn save(&mut self) {
-        let notes: Vec<String> = self.notes.iter().map(|n| format!("{{\"a\":{},\"b\":{},\"pitch\":{},\"shift\":{},\"mod\":{},\"drift\":{},\"gain\":{}}}", n.a, n.b, n.pitch, n.shift, n.modulation, n.drift, n.gain)).collect();
-        let bumps: Vec<String> = self.bumps.iter().map(|b| format!("{{\"at\":{},\"sigma\":{},\"cents\":{}}}", b.at, b.sigma, b.cents)).collect();
-        let scale = self.scale.map_or("null".to_string(), |k| format!("\"{}\"", k.name()));
-        let text = format!("{{\"version\":1,\"scale\":{scale},\"notes\":[\n{}\n],\"bumps\":[{}]}}\n", notes.join(",\n"), bumps.join(","));
-        match std::fs::write(self.project_file(), text) {
+        if self.path.is_empty() {
+            return;
+        }
+        match std::fs::write(self.project_file(), project_json(&self.notes, &self.bumps, self.scale)) {
             Ok(()) => {
                 self.dirty = false;
                 self.status = "已存檔".into();
@@ -411,30 +483,39 @@ impl App {
         }
     }
 
-    /// the saved project, if there is one and it reads
-    fn load_project(&mut self) -> bool {
-        let Ok(text) = std::fs::read_to_string(self.project_file()) else { return false };
-        let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else { return false };
-        let num = |o: &serde_json::Value, k: &str| o[k].as_f64();
-        let notes: Option<Vec<Note>> = v["notes"].as_array().map(|a| {
-            a.iter()
-                .filter_map(|o| Some(Note { a: o["a"].as_u64()? as usize, b: o["b"].as_u64()? as usize, pitch: num(o, "pitch")?, shift: num(o, "shift")?, modulation: num(o, "mod")?, drift: num(o, "drift")?, gain: num(o, "gain")? }))
-                .collect()
-        });
+    /// a project put in place, if it reads and fits the take
+    fn apply_project(&mut self, text: &str) -> bool {
         let frames = self.take.as_ref().map_or(0, |t| t.f0.len());
-        match notes {
-            Some(n) if !n.is_empty() && n.iter().all(|x| x.a < x.b && x.b <= frames) => {
-                self.notes = n;
-                self.scale = v["scale"].as_str().and_then(Scale::parse);
-                self.bumps = v["bumps"].as_array().map(|a| a.iter().filter_map(|o| Some(Bump { at: num(o, "at")?, sigma: num(o, "sigma")?, cents: num(o, "cents")? })).collect()).unwrap_or_default();
+        match parse_project(text, frames) {
+            Some((notes, bumps, scale)) => {
+                (self.notes, self.bumps, self.scale) = (notes, bumps, scale);
                 true
             }
-            _ => false,
+            None => false,
+        }
+    }
+
+    /// the saved project (beside the file, or handed over with the audio), if there is one and it reads
+    fn load_project(&mut self) -> bool {
+        match self.saved.take() {
+            Some(text) => self.apply_project(&text),
+            None if !self.path.is_empty() => std::fs::read_to_string(self.project_file()).is_ok_and(|t| self.apply_project(&t)),
+            None => false,
+        }
+    }
+
+    /// the edits changed: the hook told
+    fn report(&mut self) {
+        if let (Some(h), Some(t)) = (&mut self.on_change, &self.take) {
+            h(&project_json(&self.notes, &self.bumps, self.scale), &t.f0);
         }
     }
 
     /// the render as a 24-bit WAV at the take's rate, beside the take (TAKE_edited.wav)
     fn export(&mut self) {
+        if self.path.is_empty() {
+            return;
+        }
         self.take_renders(true);
         let Some(t) = &self.take else { return };
         let out = format!("{}_edited.wav", self.path.trim_end_matches(".wav").trim_end_matches(".WAV"));
@@ -1254,12 +1335,15 @@ impl App {
                 .labelled_by(tag.id);
                 if self.scale != before {
                     self.dirty = true;
+                    self.report();
                 }
-                if ui.button(if self.dirty { "存檔 ●" } else { "存檔" }).clicked() {
-                    self.save();
-                }
-                if ui.button("匯出").clicked() {
-                    self.export();
+                if !self.path.is_empty() {
+                    if ui.button(if self.dirty { "存檔 ●" } else { "存檔" }).clicked() {
+                        self.save();
+                    }
+                    if ui.button("匯出").clicked() {
+                        self.export();
+                    }
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label(egui::RichText::new(&self.status).color(MUTED));
@@ -1351,6 +1435,21 @@ mod tests {
     /// a made take in a temporary folder (4 s at 48 kHz: A3 from 0.5 s to 1.5 s, C4 to 2.5 s, five harmonics) with its
     /// f0 in the cache folder, so the app opens it without the network
     fn take(dir: &std::path::Path) -> String {
+        let (x, f0, rate) = made();
+        let path = dir.join("made.wav");
+        let mut w = hound::WavWriter::create(&path, hound::WavSpec { channels: 1, sample_rate: rate, bits_per_sample: 32, sample_format: hound::SampleFormat::Float }).unwrap();
+        x.iter().for_each(|v| w.write_sample(*v).unwrap());
+        w.finalize().unwrap();
+        let cache = dir.join("cache/pitch-editor");
+        std::fs::create_dir_all(&cache).unwrap();
+        let xs: Vec<f64> = x.iter().map(|v| *v as f64).collect();
+        std::fs::write(cache.join(cache_name("made", &xs, rate)), f0.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
+        std::env::set_var("XDG_CACHE_HOME", dir.join("cache"));
+        path.to_string_lossy().into()
+    }
+
+    /// the made take's samples, f0 and rate
+    fn made() -> (Vec<f32>, Vec<f64>, u32) {
         let rate = 48000u32;
         let hz = |f: usize| if (50..150).contains(&f) { 220.0 } else if (150..250).contains(&f) { 261.6256 } else { 0.0 };
         let mut phase = 0f64;
@@ -1361,22 +1460,14 @@ mod tests {
                 if f > 0.0 { (1..=5).map(|k| (phase * k as f64).sin() / k as f64).sum::<f64>() as f32 * 0.2 } else { 0.0 }
             })
             .collect();
-        let path = dir.join("made.wav");
-        let mut w = hound::WavWriter::create(&path, hound::WavSpec { channels: 1, sample_rate: rate, bits_per_sample: 32, sample_format: hound::SampleFormat::Float }).unwrap();
-        x.iter().for_each(|v| w.write_sample(*v).unwrap());
-        w.finalize().unwrap();
-        let cache = dir.join("cache/pitch-editor");
-        std::fs::create_dir_all(&cache).unwrap();
-        let f0: Vec<u8> = (0..400).flat_map(|f| (hz(f) as f64).to_le_bytes()).collect();
-        std::fs::write(cache.join(format!("made-{}-{rate}.f64", x.len())), f0).unwrap();
-        std::env::set_var("XDG_CACHE_HOME", dir.join("cache"));
-        path.to_string_lossy().into()
+        let f0 = (0..400).map(|f| hz(f) as f64).collect();
+        (x, f0, rate)
     }
 
     fn open<'a>(path: &str) -> Harness<'a, App> {
         let p = path.to_string();
         // a step is a frame of a 60 Hz screen (the harness's own quarter second makes two clicks never a double click)
-        let mut h = Harness::builder().with_step_dt(1.0 / 60.0).build_eframe(move |cc| App::new(&cc.egui_ctx, p, "no-models".into(), Box::new(|| Err("no output in the tests".into()))));
+        let mut h = Harness::builder().with_step_dt(1.0 / 60.0).build_eframe(move |cc| App::new(&cc.egui_ctx, Source::File(p), "no-models".into(), Box::new(|| Err("no output in the tests".into())), None));
         h.set_size(Vec2::new(1280.0, 720.0));
         for _ in 0..500 {
             h.step();
@@ -1424,6 +1515,53 @@ mod tests {
     /// the vibrato tool's double click, the gain drag, the push tool, the box, saving, opening again, exporting
     fn i_sel(h: &Harness<'_, App>) -> usize {
         *h.state().sel.iter().next().unwrap()
+    }
+
+    /// a take handed over as audio (a plug-in's): edited, the hook told the project and f0; the project rendered
+    /// without a window is the editor's render sample for sample; opened again with it, the same notes
+    #[test]
+    fn audio_handed_over() {
+        let (x32, f0, rate) = made();
+        let x: Vec<f64> = x32.iter().map(|v| *v as f64).collect();
+        let told: std::rc::Rc<std::cell::RefCell<Option<(String, usize)>>> = Default::default();
+        let open_audio = |project: Option<String>, told: std::rc::Rc<std::cell::RefCell<Option<(String, usize)>>>| {
+            let (x, f0) = (x.clone(), f0.clone());
+            let mut h = Harness::builder().with_step_dt(1.0 / 60.0).build_eframe(move |cc| {
+                let hook: OnChange = Box::new(move |j: &str, f: &[f64]| *told.borrow_mut() = Some((j.to_string(), f.len())));
+                App::new(&cc.egui_ctx, Source::Audio { name: "captured".into(), x, rate, f0: Some(f0), project }, "no-models".into(), Box::new(|| Err("none".into())), Some(hook))
+            });
+            h.set_size(Vec2::new(1280.0, 720.0));
+            for _ in 0..500 {
+                h.step();
+                if h.state().take.is_some() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            assert!(h.state().take.is_some(), "{}", h.state().status);
+            h.run_steps(3);
+            h
+        };
+        let mut h = open_audio(None, told.clone());
+        assert!(h.state().path.is_empty() && h.state().name == "captured");
+        assert!(h.query_by_label("存檔").is_none(), "no save button: the host keeps it");
+        let ppn = h.state().ppn as f32;
+        let p = at(&h, 0);
+        drag(&mut h, p, p - Vec2::new(0.0, 1.2 * ppn));
+        h.state_mut().take_renders(true);
+        let (json, n) = told.borrow().clone().expect("the hook told");
+        assert_eq!(n, f0.len());
+        assert!(json.contains("\"shift\":100"), "{json}");
+        let xs: Vec<f32> = x.iter().map(|v| *v as f32).collect();
+        let headless = render_project(&xs, rate, &f0, &json).unwrap();
+        let shown: Vec<f32> = h.state().rendered.iter().map(|v| *v as f32).collect();
+        let worst = headless.iter().zip(&shown).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+        assert!(headless.len() == shown.len() && worst < 1e-6, "without a window: {worst}");
+        assert!(render_project(&xs, rate, &f0, "{}").is_none() && render_project(&xs, rate, &f0[..10], &json).is_none());
+        let notes = h.state().notes.clone();
+        drop(h);
+        let h2 = open_audio(Some(json), Default::default());
+        assert_eq!(h2.state().notes, notes, "opened again with its project");
     }
 
     #[test]
