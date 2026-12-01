@@ -51,7 +51,7 @@ fn parse_project(text: &str, frames: usize) -> Option<(Vec<Note>, Vec<Bump>, Opt
     let notes: Vec<Note> = v["notes"]
         .as_array()?
         .iter()
-        .filter_map(|o| Some(Note { a: o["a"].as_u64()? as usize, b: o["b"].as_u64()? as usize, pitch: num(o, "pitch")?, shift: num(o, "shift")?, modulation: num(o, "mod")?, drift: num(o, "drift")?, gain: num(o, "gain")? }))
+        .filter_map(|o| Some(Note { a: o["a"].as_u64()? as usize, b: o["b"].as_u64()? as usize, pitch: num(o, "pitch")?, shift: num(o, "shift")?, modulation: num(o, "mod")?, drift: num(o, "drift")?, gain: num(o, "gain")?, start: num(o, "start").unwrap_or(1.0), end: num(o, "end").unwrap_or(1.0) }))
         .collect();
     if notes.is_empty() || !notes.iter().all(|x| x.a < x.b && x.b <= frames) {
         return None;
@@ -62,7 +62,10 @@ fn parse_project(text: &str, frames: usize) -> Option<(Vec<Note>, Vec<Bump>, Opt
 
 /// a project as JSON
 pub fn project_json(notes: &[Note], bumps: &[Bump], scale: Option<Scale>) -> String {
-    let notes: Vec<String> = notes.iter().map(|n| format!("{{\"a\":{},\"b\":{},\"pitch\":{},\"shift\":{},\"mod\":{},\"drift\":{},\"gain\":{}}}", n.a, n.b, n.pitch, n.shift, n.modulation, n.drift, n.gain)).collect();
+    let notes: Vec<String> = notes
+        .iter()
+        .map(|n| format!("{{\"a\":{},\"b\":{},\"pitch\":{},\"shift\":{},\"mod\":{},\"drift\":{},\"gain\":{},\"start\":{},\"end\":{}}}", n.a, n.b, n.pitch, n.shift, n.modulation, n.drift, n.gain, n.start, n.end))
+        .collect();
     let bumps: Vec<String> = bumps.iter().map(|b| format!("{{\"at\":{},\"sigma\":{},\"cents\":{}}}", b.at, b.sigma, b.cents)).collect();
     let scale = scale.map_or("null".to_string(), |k| format!("\"{}\"", k.name()));
     format!("{{\"version\":1,\"scale\":{scale},\"notes\":[\n{}\n],\"bumps\":[{}]}}\n", notes.join(",\n"), bumps.join(","))
@@ -101,6 +104,22 @@ const KEYS: f32 = 46.0;
 /// the tools in their keys' order (their names in text.rs)
 const TOOLS: [Tool; 6] = [Tool::Pitch, Tool::Vibrato, Tool::Drift, Tool::Gain, Tool::Scissors, Tool::Push];
 
+/// what a drag changes on the notes: a tool's own, or the pitch tool's spots on a note (as Logic's Flex Pitch has
+/// them: the start's and end's movement and the fine pitch above, the gain, the vibrato and the drift below)
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Param {
+    Shift,
+    Fine,
+    Vibrato,
+    Drift,
+    Start,
+    End,
+    Gain,
+}
+
+/// the pitch tool's spots on a note: above, left to right; then below
+const SPOTS: [Param; 6] = [Param::Start, Param::Fine, Param::End, Param::Gain, Param::Vibrato, Param::Drift];
+
 #[derive(Clone, Copy, PartialEq)]
 enum Tool {
     Pitch,
@@ -127,6 +146,8 @@ struct Play {
 }
 
 struct Drag {
+    /// what it changes
+    param: Param,
     y0: f32,
     before: Vec<Note>,
     start: Vec<(usize, f64)>,
@@ -774,22 +795,49 @@ impl App {
         self.notes.iter().position(|n| t >= n.a as f64 * HOP && t <= n.b as f64 * HOP && (m - (n.pitch + n.shift / 100.0)).abs() <= 0.45)
     }
 
-    fn value(n: &Note, tool: Tool) -> f64 {
+    /// what the tool's drag changes
+    fn param(tool: Tool) -> Param {
         match tool {
-            Tool::Pitch | Tool::Scissors | Tool::Push => n.shift,
-            Tool::Vibrato => n.modulation,
-            Tool::Drift => n.drift,
-            Tool::Gain => n.gain,
+            Tool::Pitch | Tool::Scissors | Tool::Push => Param::Shift,
+            Tool::Vibrato => Param::Vibrato,
+            Tool::Drift => Param::Drift,
+            Tool::Gain => Param::Gain,
         }
     }
 
-    fn set(n: &mut Note, tool: Tool, v: f64) {
-        match tool {
-            Tool::Pitch | Tool::Scissors | Tool::Push => n.shift = (v * 10.0).round() / 10.0,
-            Tool::Vibrato => n.modulation = (v.clamp(0.0, 3.0) * 100.0).round() / 100.0,
-            Tool::Drift => n.drift = (v.clamp(0.0, 3.0) * 100.0).round() / 100.0,
-            Tool::Gain => n.gain = (v.clamp(-24.0, 12.0) * 2.0).round() / 2.0,
+    fn value(n: &Note, p: Param) -> f64 {
+        match p {
+            Param::Shift | Param::Fine => n.shift,
+            Param::Vibrato => n.modulation,
+            Param::Drift => n.drift,
+            Param::Start => n.start,
+            Param::End => n.end,
+            Param::Gain => n.gain,
         }
+    }
+
+    fn set(n: &mut Note, p: Param, v: f64) {
+        let factor = |v: f64| (v.clamp(0.0, 3.0) * 100.0).round() / 100.0;
+        match p {
+            Param::Shift | Param::Fine => n.shift = (v * 10.0).round() / 10.0,
+            Param::Vibrato => n.modulation = factor(v),
+            Param::Drift => n.drift = factor(v),
+            Param::Start => n.start = factor(v),
+            Param::End => n.end = factor(v),
+            Param::Gain => n.gain = (v.clamp(-24.0, 12.0) * 2.0).round() / 2.0,
+        }
+    }
+
+    /// a double click on a spot or with a tool: the gain to 0 dB; the fine pitch to the nearest semitone; the
+    /// others to flat, or back to as sung when flat already
+    fn reset(n: &mut Note, p: Param) {
+        let to = match p {
+            Param::Gain => 0.0,
+            Param::Shift | Param::Fine => ((n.pitch + n.shift / 100.0).round() - n.pitch) * 100.0,
+            _ if App::value(n, p) == 0.0 => 1.0,
+            _ => 0.0,
+        };
+        App::set(n, p, to);
     }
 
     /// the selected notes cut (each at `at` when it is inside, else where cut_point says) and both parts selected
@@ -915,7 +963,7 @@ impl App {
                     let before = self.notes.clone();
                     for i in self.sel.clone() {
                         let n = &mut self.notes[i];
-                        (n.shift, n.modulation, n.drift, n.gain) = (0.0, 1.0, 1.0, 0.0);
+                        (n.shift, n.modulation, n.drift, n.gain, n.start, n.end) = (0.0, 1.0, 1.0, 0.0, 1.0, 1.0);
                     }
                     self.commit(before);
                 }
@@ -1221,6 +1269,25 @@ impl App {
         }
         let clip = p.with_clip_rect(area);
         let (fa, fb) = (((t0 / HOP) as usize).min(t.f0.len()), ((t_of(r.right()) / HOP) as usize + 2).min(t.f0.len()));
+        // the pitch tool's spots: on the note under the mouse (where the button went down while it is down: a drag
+        // leaves the note before egui counts it as one), or the one whose spot is dragged, when it is wide enough
+        let hover = ui.input(|i| if i.pointer.any_down() { i.pointer.press_origin() } else { i.pointer.hover_pos() });
+        let spot_note = match &self.drag {
+            Some(d) if d.param != Param::Shift => Some(d.grabbed),
+            None if self.tool == Tool::Pitch => hover.and_then(|h| {
+                self.notes.iter().position(|n| h.x >= x_of(n.a as f64) && h.x <= x_of(n.b as f64) && (h.y - y_of(n.pitch + n.shift / 100.0)).abs() <= 0.48 * ppn as f32 + 12.0)
+            }),
+            _ => None,
+        };
+        let spots: Vec<(Param, Pos2)> = match spot_note.map(|i| &self.notes[i]) {
+            Some(n) if x_of(n.b as f64) - x_of(n.a as f64) >= 60.0 => {
+                let (x0, x1, yc, dy) = (x_of(n.a as f64), x_of(n.b as f64), y_of(n.pitch + n.shift / 100.0), 0.48 * ppn as f32 + 6.0);
+                let xs = [x0 + 10.0, (x0 + x1) / 2.0, x1 - 10.0];
+                SPOTS.iter().enumerate().map(|(k, &q)| (q, Pos2::new(xs[k % 3], if k < 3 { yc - dy } else { yc + dy }))).collect()
+            }
+            _ => Vec::new(),
+        };
+        let spot_at = |c: Pos2| spots.iter().find(|s| s.1.distance(c) <= 8.0).map(|s| s.0);
         // the notes: contours as thick as the take is loud there
         for (i, n) in self.notes.iter().enumerate() {
             if n.b < fa || n.a > fb {
@@ -1277,6 +1344,28 @@ impl App {
             let w = (b.sigma * HOP * pps) as f32;
             clip.line_segment([Pos2::new(h.x - w, h.y), Pos2::new(h.x + w, h.y)], Stroke::new(1.0, col.gamma_multiply(0.6)));
             clip.add(egui::Shape::convex_polygon(vec![Pos2::new(h.x, h.y - 5.0), Pos2::new(h.x + 5.0, h.y), Pos2::new(h.x, h.y + 5.0), Pos2::new(h.x - 5.0, h.y)], col, Stroke::NONE));
+        }
+        // the spots: small dots; the one under the mouse (or dragged) larger, with its name and value
+        let lit = self.drag.as_ref().filter(|d| d.param != Param::Shift).map(|d| d.param).or_else(|| hover.and_then(spot_at));
+        for &(q, at) in &spots {
+            let on = lit == Some(q);
+            clip.circle(at, if on { 5.0 } else { 3.5 }, if on { SEL } else { NOTE }, Stroke::new(1.0, BG));
+            if on {
+                let n = &self.notes[spot_note.unwrap()];
+                let t = self.t();
+                let (name, v) = match q {
+                    Param::Start => (t.cell_start, format!("{:.0} %", n.start * 100.0)),
+                    Param::End => (t.cell_end, format!("{:.0} %", n.end * 100.0)),
+                    Param::Fine | Param::Shift => (t.cell_fine, format!("{:+.1} cent", n.shift)),
+                    Param::Gain => (t.cell_volume, format!("{:+.1} dB", n.gain)),
+                    Param::Vibrato => (t.cell_vibrato, format!("{:.0} %", n.modulation * 100.0)),
+                    Param::Drift => (t.cell_drift, format!("{:.0} %", n.drift * 100.0)),
+                };
+                let below = SPOTS.iter().position(|s| *s == q).unwrap() >= 3;
+                let (anchor, dy) = if below { (egui::Align2::CENTER_TOP, 9.0) } else { (egui::Align2::CENTER_BOTTOM, -9.0) };
+                clip.text(at + Vec2::new(0.0, dy), anchor, format!("{name} {v}"), egui::FontId::proportional(11.0), TEXT);
+                ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
+            }
         }
         let now = self.now();
         let px = x_of(now / HOP);
@@ -1358,7 +1447,9 @@ impl App {
                 }
             } else {
                 self.sel_bump = None;
-                let hit = self.note_at(t_of(c.x), m_of(c.y));
+                // a spot of the pitch tool, else the note itself
+                let spot = if self.tool == Tool::Pitch { spot_at(c) } else { None };
+                let hit = if spot.is_some() { spot_note } else { self.note_at(t_of(c.x), m_of(c.y)) };
                 match hit {
                     Some(i) if self.tool == Tool::Scissors => {
                         if resp.clicked() {
@@ -1375,10 +1466,11 @@ impl App {
                             self.sel = BTreeSet::from([i]);
                         }
                         if resp.drag_started() {
-                            let start = self.sel.iter().map(|&k| (k, App::value(&self.notes[k], self.tool))).collect();
+                            let param = spot.unwrap_or(App::param(self.tool));
+                            let start = self.sel.iter().map(|&k| (k, App::value(&self.notes[k], param))).collect();
                             let g = &self.notes[i];
                             let cued = (g.pitch + g.shift / 100.0).round() as i64;
-                            self.drag = Some(Drag { y0: c.y, before: self.notes.clone(), start, grabbed: i, cued });
+                            self.drag = Some(Drag { param, y0: c.y, before: self.notes.clone(), start, grabbed: i, cued });
                         }
                     }
                     None => {
@@ -1392,14 +1484,26 @@ impl App {
                 }
             }
         }
-        if resp.double_clicked() && !matches!(self.tool, Tool::Pitch | Tool::Scissors | Tool::Push) {
+        // a double click: with a tool, its value; with the pitch tool, a spot's
+        if resp.double_clicked() && !matches!(self.tool, Tool::Scissors | Tool::Push) {
             // (the button is up again when the second click counts: the last place the mouse was)
             let where_ = pos.or(ui.input(|i| i.pointer.latest_pos()));
-            if let Some(i) = where_.and_then(|c| self.note_at(t_of(c.x), m_of(c.y))) {
+            let target = match (self.tool, where_) {
+                (Tool::Pitch, Some(c)) => spot_at(c).zip(spot_note),
+                (_, Some(c)) if self.tool != Tool::Pitch => self.note_at(t_of(c.x), m_of(c.y)).map(|i| (App::param(self.tool), i)),
+                _ => None,
+            };
+            if let Some((param, i)) = target {
                 let before = self.notes.clone();
-                let to = if self.tool == Tool::Gain { 0.0 } else if App::value(&self.notes[i], self.tool) == 0.0 { 1.0 } else { 0.0 };
+                // the clicked note says flat or back for all the chosen ones
+                let mut clicked = self.notes[i].clone();
+                App::reset(&mut clicked, param);
+                let to = App::value(&clicked, param);
                 for k in self.sel.clone() {
-                    App::set(&mut self.notes[k], self.tool, to);
+                    match param {
+                        Param::Fine | Param::Shift => App::reset(&mut self.notes[k], param),
+                        _ => App::set(&mut self.notes[k], param, to),
+                    }
                 }
                 self.commit(before);
             }
@@ -1413,8 +1517,8 @@ impl App {
         if let (Some(d), Some(c)) = (&self.drag, pos) {
             let dm = (d.y0 - c.y) as f64 / self.ppn; // semitones dragged
             for &(k, v0) in &d.start {
-                let v = match self.tool {
-                    Tool::Pitch => {
+                let v = match d.param {
+                    Param::Shift => {
                         let mut cents = dm * 100.0;
                         if self.snap && !mods.alt {
                             // the grabbed note lands on a semitone, the others move with it
@@ -1425,14 +1529,15 @@ impl App {
                         }
                         v0 + cents
                     }
-                    Tool::Vibrato | Tool::Drift => v0 + dm * 0.25,
-                    Tool::Gain => v0 + dm,
-                    Tool::Scissors | Tool::Push => v0,
+                    // a quarter of the pitch tool's pace, never snapped
+                    Param::Fine => v0 + dm * 25.0,
+                    Param::Vibrato | Param::Drift | Param::Start | Param::End => v0 + dm * 0.25,
+                    Param::Gain => v0 + dm,
                 };
-                App::set(&mut self.notes[k], self.tool, v);
+                App::set(&mut self.notes[k], d.param, v);
             }
             // the pitch tool: the grabbed note sounds at each semitone it reaches, moved there
-            if self.tool == Tool::Pitch {
+            if d.param == Param::Shift && self.tool == Tool::Pitch {
                 let g = &self.notes[d.grabbed];
                 let m = g.pitch + g.shift / 100.0;
                 if m.round() as i64 != d.cued {
@@ -1630,15 +1735,23 @@ impl App {
                     let near = m.round() as i64;
                     format!("{} {:+.0} cent", note_name(near, c3), (m - near as f64) * 100.0)
                 };
-                let cells: [(&str, String, Color32); 5] = match &one {
+                let cells: [(&str, String, Color32); 6] = match &one {
                     Some(n) => [
                         (t.cell_pitch, name(n.pitch + n.shift / 100.0), TEXT),
                         (t.cell_shift, format!("{:+.1} cent", n.shift), if n.shift > 0.0 { UP } else if n.shift < 0.0 { DOWN } else { TEXT }),
                         (t.cell_vibrato, format!("{:.0} %", n.modulation * 100.0), TEXT),
                         (t.cell_drift, format!("{:.0} %", n.drift * 100.0), TEXT),
                         (t.cell_volume, format!("{:+.1} dB", n.gain), TEXT),
+                        (t.cell_ends, format!("{:.0} / {:.0} %", n.start * 100.0, n.end * 100.0), TEXT),
                     ],
-                    None => [(t.cell_pitch, "—".into(), MUTED), (t.cell_shift, "—".into(), MUTED), (t.cell_vibrato, "—".into(), MUTED), (t.cell_drift, "—".into(), MUTED), (t.cell_volume, "—".into(), MUTED)],
+                    None => [
+                        (t.cell_pitch, "—".into(), MUTED),
+                        (t.cell_shift, "—".into(), MUTED),
+                        (t.cell_vibrato, "—".into(), MUTED),
+                        (t.cell_drift, "—".into(), MUTED),
+                        (t.cell_volume, "—".into(), MUTED),
+                        (t.cell_ends, "—".into(), MUTED),
+                    ],
                 };
                 for (k, v, col) in cells {
                     egui::Frame::new().stroke(Stroke::new(1.0, GRID)).inner_margin(egui::Margin::symmetric(8, 4)).show(ui, |ui| {
@@ -1862,6 +1975,61 @@ mod tests {
     fn note_names() {
         assert_eq!([note_name(60, false), note_name(59, false), note_name(69, false), note_name(61, false)], ["C4", "B3", "A4", "C♯4"]);
         assert_eq!([note_name(60, true), note_name(59, true), note_name(0, true)], ["C3", "B2", "C-2"]);
+    }
+
+    /// the pitch tool's spots on a note (as Logic's Flex Pitch): the start's movement dragged and double-clicked flat,
+    /// the fine pitch dragged without the snap; both kept in the project
+    #[test]
+    fn the_pitch_tools_spots() {
+        let dir = std::env::temp_dir().join(format!("kotone-test-spots-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // (the settings stay the other test's: the environment is the process's; the folder stays too, as its cache)
+        let path = take(&dir);
+        let mut h = open(&path);
+        let spot = |h: &Harness<App>, k: usize| {
+            let a = h.state();
+            let n = &a.notes[0];
+            let x = |f: usize| a.area.left() + ((f as f64 * HOP - a.t0) * a.pps) as f32;
+            let yc = a.area.top() + ((a.top - (n.pitch + n.shift / 100.0)) * a.ppn) as f32;
+            let dy = 0.48 * a.ppn as f32 + 6.0;
+            let xs = [x(n.a) + 10.0, (x(n.a) + x(n.b)) / 2.0, x(n.b) - 10.0];
+            Pos2::new(xs[k % 3], if k < 3 { yc - dy } else { yc + dy })
+        };
+        let ppn = h.state().ppn as f32;
+        // the start (above, on the left) dragged down two semitones' distance: half its movement
+        let s = spot(&h, 0);
+        drag(&mut h, s, s + Vec2::new(0.0, 2.0 * ppn));
+        {
+            let n = &h.state().notes[0];
+            assert_eq!((n.start, n.end, n.shift, n.modulation, n.drift), (0.5, 1.0, 0.0, 1.0, 1.0), "the start only");
+            assert!(h.state().sel.contains(&0) && !h.state().undo.is_empty());
+        }
+        // a double click on it: flat
+        let s = spot(&h, 0);
+        click(&mut h, s);
+        click(&mut h, s);
+        h.run_steps(2);
+        assert_eq!(h.state().notes[0].start, 0.0, "flat");
+        // the fine pitch (above, in the middle) a semitone's distance up: 25 cents, not snapped
+        let s = spot(&h, 1);
+        drag(&mut h, s, s - Vec2::new(0.0, ppn));
+        assert_eq!(h.state().notes[0].shift, 25.0, "fine");
+        // the vibrato (below, in the middle) and the volume (below, on the left)
+        let s = spot(&h, 4);
+        drag(&mut h, s, s + Vec2::new(0.0, 2.0 * ppn));
+        let s = spot(&h, 3);
+        drag(&mut h, s, s - Vec2::new(0.0, 3.0 * ppn));
+        let n = h.state().notes[0].clone();
+        assert_eq!((n.modulation, n.gain), (0.5, 3.0), "vibrato and volume");
+        // kept in the project
+        let text = project_json(&h.state().notes, &[], None);
+        let (back, _, _) = parse_project(&text, 400).unwrap();
+        assert_eq!(back[0], n);
+        // an older project (no start or end): as sung
+        let old = text.replace(",\"start\":0,\"end\":1", "");
+        assert!(old.len() < text.len());
+        assert_eq!(parse_project(&old, 400).unwrap().0[0].start, 1.0);
     }
 
     #[test]

@@ -20,6 +20,8 @@ pub const RAMP: f64 = 0.03;
 pub const DRIFT_WIN: usize = 35;
 /// a note's gain fades in and out over this at its ends
 pub const GAIN_RAMP: f64 = 0.01;
+/// a note's start and end (where its pitch comes in and falls away): this long, at most a third of the note each
+pub const EDGE: f64 = 0.2;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Note {
@@ -33,16 +35,38 @@ pub struct Note {
     pub modulation: f64,
     pub drift: f64,
     pub gain: f64,
+    /// the pitch's movement (drift and modulation) at its start and at its end, over EDGE, as factors on top of the
+    /// others: 0 takes out a scoop into the note or a fall out of it, 1 as sung
+    pub start: f64,
+    pub end: f64,
 }
 
 impl Note {
     pub fn new(a: usize, b: usize, pitch: f64) -> Note {
-        Note { a, b, pitch, shift: 0.0, modulation: 1.0, drift: 1.0, gain: 0.0 }
+        Note { a, b, pitch, shift: 0.0, modulation: 1.0, drift: 1.0, gain: 0.0, start: 1.0, end: 1.0 }
     }
 
     /// whether the pitch is edited (the gain needs no resynthesis)
     pub fn pitch_edited(&self) -> bool {
-        self.shift != 0.0 || self.modulation != 1.0 || self.drift != 1.0
+        self.shift != 0.0 || self.modulation != 1.0 || self.drift != 1.0 || self.start != 1.0 || self.end != 1.0
+    }
+
+    /// the factor on the pitch's movement at frame `i` of the note (of `len`): `start` over the first half of EDGE,
+    /// `end` over the last, 1 from EDGE in (a half cosine between: a scoop lasts most of EDGE)
+    pub fn ends_at(&self, i: usize, len: usize) -> f64 {
+        let edge = ((EDGE / HOP) as usize).min(len / 3);
+        if edge == 0 {
+            return 1.0;
+        }
+        let ease = |f: f64, u: f64| f + (1.0 - f) * (0.5 - 0.5 * (std::f64::consts::PI * (2.0 * u - 1.0).clamp(0.0, 1.0)).cos());
+        let mut e = 1.0;
+        if i < edge {
+            e *= ease(self.start, i as f64 / edge as f64);
+        }
+        if i + edge >= len {
+            e *= ease(self.end, (len - 1 - i) as f64 / edge as f64);
+        }
+        e
     }
 }
 
@@ -158,7 +182,8 @@ pub fn split(midi: &[f64], a: usize, b: usize, pitch: f64) -> (Vec<f64>, Vec<f64
     (drift, modulation)
 }
 
-/// Cents per frame: each pitch-edited note's shift, plus its modulation and drift scaled, ramped over RAMP at its ends
+/// Cents per frame: each pitch-edited note's shift, plus its modulation and drift scaled (and at its start and end
+/// by `start` and `end`), ramped over RAMP at its ends
 pub fn offsets(notes: &[Note], midi: &[f64]) -> Vec<f64> {
     let n = midi.len();
     let mut off = vec![0.0; n];
@@ -170,7 +195,7 @@ pub fn offsets(notes: &[Note], midi: &[f64]) -> Vec<f64> {
         }
         let len = b - a;
         let k = rr.min(len / 2);
-        let parts = (nt.modulation != 1.0 || nt.drift != 1.0).then(|| split(midi, a, b, nt.pitch));
+        let parts = (nt.modulation != 1.0 || nt.drift != 1.0 || nt.start != 1.0 || nt.end != 1.0).then(|| split(midi, a, b, nt.pitch));
         for i in 0..len {
             let mut shape: f64 = 1.0;
             if k > 0 {
@@ -183,7 +208,8 @@ pub fn offsets(notes: &[Note], midi: &[f64]) -> Vec<f64> {
             }
             let mut c = nt.shift;
             if let Some((drift, modulation)) = &parts {
-                c += 100.0 * ((nt.modulation - 1.0) * modulation[i] + (nt.drift - 1.0) * drift[i]);
+                let e = nt.ends_at(i, len);
+                c += 100.0 * ((nt.modulation * e - 1.0) * modulation[i] + (nt.drift * e - 1.0) * drift[i]);
             }
             off[a + i] += c * shape;
         }
@@ -267,8 +293,8 @@ pub fn cut_point(midi: &[f64], n: &Note) -> Option<usize> {
     Some(if best >= 0.5 { at } else { (n.a + n.b) / 2 })
 }
 
-/// A note cut at frame `at` (inside it, at least 2 frames from each end) into two that keep its edits; each part's
-/// pitch is its own. None when `at` does not fit.
+/// A note cut at frame `at` (inside it, at least 2 frames from each end) into two that keep its edits (the start's
+/// on the first, the end's on the second); each part's pitch is its own. None when `at` does not fit.
 pub fn split_note(midi: &[f64], n: &Note, at: usize) -> Option<(Note, Note)> {
     if at < n.a + 2 || at + 2 > n.b {
         return None;
@@ -277,12 +303,13 @@ pub fn split_note(midi: &[f64], n: &Note, at: usize) -> Option<(Note, Note)> {
         let has = midi[a..b].iter().any(|v| v.is_finite());
         Note { a, b, pitch: if has { note_pitch(midi, a, b) } else { n.pitch }, ..n.clone() }
     };
-    Some((part(n.a, at), part(at, n.b)))
+    let (first, second) = (part(n.a, at), part(at, n.b));
+    Some((Note { end: 1.0, ..first }, Note { start: 1.0, ..second }))
 }
 
-/// Two notes that touch (the first ends where the second starts) as one, with the first's edits
+/// Two notes that touch (the first ends where the second starts) as one, with the first's edits (and the second's end)
 pub fn merge_notes(midi: &[f64], first: &Note, second: &Note) -> Option<Note> {
-    (first.b == second.a).then(|| Note { a: first.a, b: second.b, pitch: note_pitch(midi, first.a, second.b), ..first.clone() })
+    (first.b == second.a).then(|| Note { a: first.a, b: second.b, pitch: note_pitch(midi, first.a, second.b), end: second.end, ..first.clone() })
 }
 
 /// A key chosen by hand for snapping (never guessed from the take): its tonic (0 = C) and major or (natural) minor
