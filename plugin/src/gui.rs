@@ -1,0 +1,293 @@
+//! The plug-in's window: the editor (the same as the standalone one) inside the host's window, through baseview and
+//! egui. Above it a strip with the Capture button. The editor works on the captured take; while nothing is captured
+//! the strip says how to capture. Playback is the host's: the editor's render plays over the take's stretch when the
+//! host plays, the playhead follows the host, auditioning sounds through the plug-in's output.
+use crate::clap::{gui_of, HostPtr, Inner};
+use baseview::dpi::PhysicalSize;
+use clap_sys::ext::gui::*;
+use clap_sys::plugin::clap_plugin;
+use pitch_editor::{App, OnChange, Output, Source};
+use raw_window_handle::{HandleError, HasWindowHandle, RawWindowHandle, WindowHandle};
+use std::ffi::{c_char, CStr};
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+
+const DEFAULT: (u32, u32) = (1200, 700);
+const MIN: (u32, u32) = (640, 400);
+
+#[cfg(target_os = "linux")]
+const API: &CStr = CLAP_WINDOW_API_X11;
+#[cfg(target_os = "windows")]
+const API: &CStr = CLAP_WINDOW_API_WIN32;
+#[cfg(target_os = "macos")]
+const API: &CStr = CLAP_WINDOW_API_COCOA;
+
+/// An open window
+pub struct Gui {
+    window: Option<baseview::Window>,
+    size: (u32, u32),
+}
+
+impl Gui {
+    pub fn main_thread_callback(&self) {
+        if let Some(w) = &self.window {
+            w.host_main_thread_callback();
+        }
+    }
+}
+
+/// the editor's sound through the plug-in: the render in place of the take, the host's place as the playhead
+struct HostOutput {
+    inner: Arc<Inner>,
+    at: usize,
+}
+
+impl Output for HostOutput {
+    fn play(&self, buf: Arc<Vec<f32>>, _rate: u32, _from: f64) {
+        // (starting the host's transport is the host's: the editor's render is put in place for when it plays)
+        self.swap(buf);
+    }
+    fn swap(&self, buf: Arc<Vec<f32>>) {
+        self.inner.play(self.at, buf);
+    }
+    fn stop(&self) {}
+    fn state(&self) -> (bool, f64) {
+        let s = &self.inner.shared;
+        let rate = self.inner.rate().max(1.0);
+        (s.playing.load(Ordering::Relaxed), (s.position.load(Ordering::Relaxed) - self.at as i64).max(0) as f64 / rate)
+    }
+    fn cue(&self, midi: f64) {
+        *self.inner.shared.cue.lock().unwrap() = Some(Arc::new(pitch_editor::tone(midi, self.inner.rate())));
+    }
+    fn describe(&self) -> String {
+        "宿主（播放鍵用宿主的）".into()
+    }
+}
+
+/// the editor on the window's thread; it is made there (in `ui`) and stays there
+struct NotSent(App);
+// Safety: the App is created, used and dropped on the window's thread only; the Editor is moved to that thread
+// before it holds one (the field is None until then).
+unsafe impl Send for NotSent {}
+
+struct Editor {
+    inner: Arc<Inner>,
+    app: Option<NotSent>,
+    gen: u64,
+    ctx: Option<egui::Context>,
+}
+
+impl Editor {
+    /// the editor on the document's take (none while nothing is captured)
+    fn open(&mut self, ctx: &egui::Context) {
+        let (x, rate, f0, project, at) = {
+            let d = self.inner.doc.lock().unwrap();
+            if d.take.is_empty() {
+                self.app = None;
+                return;
+            }
+            (d.take.iter().map(|v| *v as f64).collect::<Vec<f64>>(), d.rate, d.f0.clone(), d.project.clone(), d.at as usize)
+        };
+        let source = Source::Audio { name: "擷取".into(), x, rate, f0: (!f0.is_empty()).then_some(f0), project: (!project.is_empty()).then_some(project) };
+        let (out, hook) = (self.inner.clone(), self.inner.clone());
+        let on_change: OnChange = Box::new(move |p: &str, f0: &[f64]| hook.edited(p, f0));
+        let open_output = Box::new(move || Ok(Box::new(HostOutput { inner: out.clone(), at }) as Box<dyn Output>));
+        self.app = Some(NotSent(App::new(ctx, source, self.inner.models.clone(), open_output, Some(on_change))));
+    }
+}
+
+impl egui_baseview::App for Editor {
+    fn build(&mut self, ctx: egui::Context, _frame: &mut egui_baseview::Frame) -> Result<(), baseview::HandlerError> {
+        self.ctx = Some(ctx);
+        Ok(())
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut egui_baseview::Frame) {
+        let ctx = ui.ctx().clone();
+        let g = self.inner.take_gen.load(Ordering::Relaxed);
+        if g != self.gen || (self.app.is_none() && self.gen == u64::MAX) {
+            self.gen = g;
+            self.open(&ctx);
+        }
+        let armed = self.inner.shared.armed.load(Ordering::Relaxed);
+        egui::Panel::top("capture").exact_size(34.0).show(ui, |ui| {
+            ui.horizontal_centered(|ui| {
+                if ui.selectable_label(armed, if armed { "● 擷取中" } else { "○ 擷取" }).clicked() {
+                    self.inner.capture_from_editor(!armed);
+                }
+                let note = if armed {
+                    "在宿主按播放，唱過要修的段落；結束後再按一次「擷取」"
+                } else if self.app.is_none() {
+                    "還沒有擷取：按「擷取」，再在宿主播放這一軌"
+                } else {
+                    "編輯後在宿主播放就是修正後的聲音"
+                };
+                ui.label(egui::RichText::new(note).weak());
+            });
+        });
+        match &mut self.app {
+            Some(a) => a.0.frame(ui),
+            None => {
+                egui::CentralPanel::default().show(ui, |_| {});
+            }
+        }
+        // the host's playhead moves without input: keep drawing while it plays
+        if self.inner.shared.playing.load(Ordering::Relaxed) || armed {
+            ctx.request_repaint();
+        }
+    }
+}
+
+/// the host's window, for baseview
+struct Parent(RawWindowHandle);
+
+impl HasWindowHandle for Parent {
+    fn window_handle(&self) -> Result<WindowHandle<'_>, HandleError> {
+        Ok(unsafe { WindowHandle::borrow_raw(self.0) })
+    }
+}
+
+/// X11: baseview's window thread asks for the main thread through the host
+struct Caller(HostPtr);
+
+impl baseview::host::HostMainThreadCaller for Caller {
+    fn call_main_thread(&mut self) {
+        self.0.request_callback();
+    }
+}
+
+fn parent_of(w: &clap_window) -> Option<RawWindowHandle> {
+    unsafe {
+        #[cfg(target_os = "linux")]
+        {
+            if w.specific.x11 == 0 {
+                return None;
+            }
+            Some(RawWindowHandle::Xlib(raw_window_handle::XlibWindowHandle::new(w.specific.x11 as _)))
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let h = std::num::NonZeroIsize::new(w.specific.win32 as isize)?;
+            Some(RawWindowHandle::Win32(raw_window_handle::Win32WindowHandle::new(h)))
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let v = std::ptr::NonNull::new(w.specific.cocoa)?;
+            Some(RawWindowHandle::AppKit(raw_window_handle::AppKitWindowHandle::new(v)))
+        }
+    }
+}
+
+// ---- the extension
+
+unsafe extern "C" fn is_api_supported(_: *const clap_plugin, api: *const c_char, floating: bool) -> bool {
+    !floating && !api.is_null() && CStr::from_ptr(api) == API
+}
+
+unsafe extern "C" fn get_preferred_api(_: *const clap_plugin, api: *mut *const c_char, floating: *mut bool) -> bool {
+    *api = API.as_ptr();
+    *floating = false;
+    true
+}
+
+unsafe extern "C" fn create(p: *const clap_plugin, api: *const c_char, floating: bool) -> bool {
+    if !is_api_supported(p, api, floating) {
+        return false;
+    }
+    let (gui, _) = gui_of(p);
+    *gui = Some(Gui { window: None, size: DEFAULT });
+    true
+}
+
+unsafe extern "C" fn destroy(p: *const clap_plugin) {
+    let (gui, _) = gui_of(p);
+    if let Some(w) = gui.take().and_then(|g| g.window) {
+        w.close();
+    }
+}
+
+unsafe extern "C" fn set_scale(_: *const clap_plugin, _scale: f64) -> bool {
+    // (baseview reads the system's scale)
+    false
+}
+
+unsafe extern "C" fn get_size(p: *const clap_plugin, w: *mut u32, h: *mut u32) -> bool {
+    let (gui, _) = gui_of(p);
+    let (a, b) = gui.as_ref().map_or(DEFAULT, |g| g.size);
+    (*w, *h) = (a, b);
+    true
+}
+
+unsafe extern "C" fn can_resize(_: *const clap_plugin) -> bool {
+    true
+}
+
+unsafe extern "C" fn get_resize_hints(_: *const clap_plugin, hints: *mut clap_gui_resize_hints) -> bool {
+    *hints = clap_gui_resize_hints { can_resize_horizontally: true, can_resize_vertically: true, preserve_aspect_ratio: false, aspect_ratio_width: 0, aspect_ratio_height: 0 };
+    true
+}
+
+unsafe extern "C" fn adjust_size(_: *const clap_plugin, w: *mut u32, h: *mut u32) -> bool {
+    (*w, *h) = ((*w).max(MIN.0), (*h).max(MIN.1));
+    true
+}
+
+unsafe extern "C" fn set_size(p: *const clap_plugin, w: u32, h: u32) -> bool {
+    let (gui, _) = gui_of(p);
+    let Some(g) = gui.as_mut() else { return false };
+    g.size = (w.max(MIN.0), h.max(MIN.1));
+    if let Some(win) = &g.window {
+        let _ = win.resize(PhysicalSize::new(g.size.0, g.size.1));
+    }
+    true
+}
+
+unsafe extern "C" fn set_parent(p: *const clap_plugin, window: *const clap_window) -> bool {
+    let (gui, inner) = gui_of(p);
+    let (Some(g), Some(raw)) = (gui.as_mut(), window.as_ref().and_then(parent_of)) else { return false };
+    let parent = Parent(raw);
+    let settings = egui_baseview::EguiWindowSettings::new().with_title("Pitch Editor").with_size(PhysicalSize::new(g.size.0, g.size.1)).with_resizable(true).with_parent(&parent);
+    let host = baseview::host::Host::new().with_main_thread(Caller(inner.host));
+    let editor = Editor { inner, app: None, gen: u64::MAX, ctx: None };
+    match egui_baseview::EguiWindow::create_with_host(settings, editor, Some(host)) {
+        Ok(w) => {
+            g.window = Some(w);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+unsafe extern "C" fn set_transient(_: *const clap_plugin, _: *const clap_window) -> bool {
+    false
+}
+
+unsafe extern "C" fn suggest_title(_: *const clap_plugin, _: *const c_char) {}
+
+unsafe extern "C" fn show(p: *const clap_plugin) -> bool {
+    let (gui, _) = gui_of(p);
+    gui.as_ref().and_then(|g| g.window.as_ref()).is_some_and(|w| w.show().is_ok())
+}
+
+unsafe extern "C" fn hide(p: *const clap_plugin) -> bool {
+    let (gui, _) = gui_of(p);
+    gui.as_ref().and_then(|g| g.window.as_ref()).is_some_and(|w| w.hide().is_ok())
+}
+
+pub static GUI: clap_plugin_gui = clap_plugin_gui {
+    is_api_supported: Some(is_api_supported),
+    get_preferred_api: Some(get_preferred_api),
+    create: Some(create),
+    destroy: Some(destroy),
+    set_scale: Some(set_scale),
+    get_size: Some(get_size),
+    can_resize: Some(can_resize),
+    get_resize_hints: Some(get_resize_hints),
+    adjust_size: Some(adjust_size),
+    set_size: Some(set_size),
+    set_parent: Some(set_parent),
+    set_transient: Some(set_transient),
+    suggest_title: Some(suggest_title),
+    show: Some(show),
+    hide: Some(hide),
+};

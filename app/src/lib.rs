@@ -284,6 +284,23 @@ fn load(path: String, models: String) -> Result<Take, String> {
     analyse(&stem, x, rate, &models, None)
 }
 
+/// the cue: 0.35 s of a soft tone (a few harmonics, falling off), a 5 ms rise, an exponential fall, the last 20 ms
+/// faded to nothing; peak about -14 dBFS
+pub fn tone(midi: f64, rate: f64) -> Vec<f32> {
+    let hz = 440.0 * 2f64.powf((midi - 69.0) / 12.0);
+    let n = (0.35 * rate) as usize;
+    let (rise, fall) = (0.005 * rate, 0.02 * rate);
+    (0..n)
+        .map(|i| {
+            let t = i as f64 / rate;
+            let ph = 2.0 * std::f64::consts::PI * hz * t;
+            let v = ph.sin() + 0.35 * (2.0 * ph).sin() + 0.12 * (3.0 * ph).sin();
+            let env = (i as f64 / rise).min(1.0) * (-t * 6.0).exp() * ((n - i) as f64 / fall).min(1.0);
+            (0.2 * v / 1.47 * env) as f32
+        })
+        .collect()
+}
+
 /// the f0 cache's file for a take: its name, length and rate, and a hash of a sample of it (two captures of the same
 /// length are told apart)
 fn cache_name(name: &str, x: &[f64], rate: u32) -> String {

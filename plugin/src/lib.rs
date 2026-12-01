@@ -2,3 +2,4 @@
 pub mod engine;
 pub mod state;
 pub mod clap;
+pub mod gui;

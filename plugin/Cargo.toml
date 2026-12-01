@@ -10,3 +10,12 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 pitch-core = { path = "../core" }
 clap-sys = "0.6.0"
+pitch-editor = { path = "../app", default-features = false }
+egui = "0.37.0"
+egui-baseview = { version = "0.9.0", features = ["opengl"] }
+baseview = "0.4.2"
+raw-window-handle = "0.6"
+
+[dev-dependencies]
+x11rb = "0.13"
+hound = "3"

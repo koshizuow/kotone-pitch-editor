@@ -215,3 +215,46 @@ fn captured_played_saved_and_loaded() {
         }
     }
 }
+
+/// a project loaded with the host's project, no window open: the render with its edits plays, made on another thread
+#[test]
+fn a_saved_project_plays_rendered() {
+    unsafe {
+        let p = make();
+        // 2 s of A3 (five harmonics), its f0, and a project with the note up a semitone
+        let rate = RATE as u32;
+        let mut ph = 0f64;
+        let take: Vec<f32> = (0..2 * rate as usize)
+            .map(|_| {
+                ph += 2.0 * std::f64::consts::PI * 220.0 / RATE;
+                ((1..=5).map(|k| (ph * k as f64).sin() / k as f64).sum::<f64>() * 0.2) as f32
+            })
+            .collect();
+        let f0 = vec![220.0; 200];
+        let project = r#"{"version":1,"scale":null,"notes":[{"a":10,"b":190,"pitch":57,"shift":100,"mod":1,"drift":1,"gain":0}],"bumps":[]}"#.to_string();
+        let want = pitch_editor::render_project(&take, rate, &f0, &project).unwrap();
+        assert!(want.iter().zip(&take).any(|(a, b)| (a - b).abs() > 1e-3), "the edit changes the sound");
+        let at = RATE as usize; // the take from 1 s on the song
+        let saved = pitch_editor_plugin::state::Saved { rate, at: at as u64, take: take.clone(), f0, project };
+        let st: &clap_plugin_state = ext(p, CLAP_EXT_STATE);
+        let mut inp = In(saved.to_bytes(), 0);
+        let is = clap_istream { ctx: &mut inp as *mut _ as *mut c_void, read: Some(i_read) };
+        assert!((st.load.unwrap())(p, &is));
+        // played from 1.5 s on the song: the take at once, the render once the thread is done (within 5 s)
+        let from = at + rate as usize / 2;
+        let t0 = std::time::Instant::now();
+        let mut got = Vec::new();
+        while t0.elapsed().as_secs() < 5 {
+            let (mut l, mut r) = (vec![0.0; N], vec![0.0; N]);
+            block(p, &mut l, &mut r, Some(from as f64 / RATE), None);
+            if (0..N).all(|j| (l[j] - want[from - at + j]).abs() < 1e-6) {
+                got = l;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(!got.is_empty(), "the render never came");
+        ((*p).deactivate.unwrap())(p);
+        ((*p).destroy.unwrap())(p);
+    }
+}

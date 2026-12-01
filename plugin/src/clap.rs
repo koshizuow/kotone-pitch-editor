@@ -6,6 +6,7 @@ use crate::engine::{Capture, Engine, Playback, Shared};
 use crate::state::Saved;
 use clap_sys::events::*;
 use clap_sys::ext::audio_ports::*;
+use clap_sys::ext::gui::CLAP_EXT_GUI;
 use clap_sys::ext::params::*;
 use clap_sys::ext::state::*;
 use clap_sys::factory::plugin_factory::*;
@@ -17,7 +18,7 @@ use clap_sys::process::*;
 use clap_sys::stream::*;
 use clap_sys::version::CLAP_VERSION;
 use std::ffi::{c_char, c_void, CStr};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// the longest take: ten minutes of song from its start
@@ -43,40 +44,75 @@ static DESC: Desc = Desc(clap_plugin_descriptor {
     features: &FEATURES.0 as *const _ as *const *const c_char,
 });
 
+/// the host, usable from any thread (CLAP says which of its functions may be called from where)
+#[derive(Clone, Copy)]
+pub struct HostPtr(pub *const clap_host);
+unsafe impl Send for HostPtr {}
+unsafe impl Sync for HostPtr {}
+
+impl HostPtr {
+    /// asks for on_main_thread (thread-safe in CLAP)
+    pub fn request_callback(&self) {
+        unsafe {
+            if let Some(f) = (*self.0).request_callback {
+                f(self.0);
+            }
+        }
+    }
+
+    unsafe fn ext<T>(&self, id: &CStr) -> Option<&T> {
+        let f = (*self.0).get_extension?;
+        (f(self.0, id.as_ptr()) as *const T).as_ref()
+    }
+}
+
+/// What the instance's threads share: the audio thread's half, the document, the work for the main thread
+pub struct Inner {
+    pub shared: Arc<Shared>,
+    pub host: HostPtr,
+    /// the document: the take and the editor's project
+    pub doc: Mutex<Saved>,
+    /// bumped when the take is replaced (a new capture, a loaded state): an open editor starts again on it
+    pub take_gen: AtomicU64,
+    rate: AtomicU64,
+    /// what plays now, and every buffer handed to the audio thread until it has let go of it (so that it is never
+    /// the last owner: nothing is freed on the audio thread)
+    current: Mutex<Option<Arc<Playback>>>,
+    kept: Mutex<Vec<Arc<Playback>>>,
+    /// main-thread work asked for from other threads
+    want_buffer: AtomicBool,
+    want_take: AtomicBool,
+    want_dirty: AtomicBool,
+    want_rescan: AtomicBool,
+    /// the folder with the pitch model
+    pub models: String,
+}
+
 /// One instance
 pub struct Plugin {
     clap: clap_plugin,
-    host: *const clap_host,
-    pub shared: Arc<Shared>,
-    rate: f64,
+    pub inner: Arc<Inner>,
     /// the audio thread's (between activate and deactivate), and its room for in-place input
     engine: Option<Engine>,
     scratch: Vec<Vec<f32>>,
-    /// main-thread work asked for by the audio thread
-    want_buffer: AtomicBool,
-    want_take: AtomicBool,
-    /// the document: the take and the editor's project
-    pub doc: Mutex<Saved>,
+    gui: Option<crate::gui::Gui>,
 }
-
-unsafe impl Send for Plugin {}
-unsafe impl Sync for Plugin {}
 
 unsafe fn this<'a>(p: *const clap_plugin) -> &'a mut Plugin {
     &mut *((*p).plugin_data as *mut Plugin)
 }
 
-impl Plugin {
-    fn request_callback(&self) {
-        unsafe {
-            if let Some(f) = (*self.host).request_callback {
-                f(self.host);
-            }
-        }
+impl Inner {
+    pub fn rate(&self) -> f64 {
+        f64::from_bits(self.rate.load(Ordering::Relaxed))
     }
 
-    /// a Capture change, from the audio thread or a flush
-    fn set_capture(&self, on: bool) {
+    fn request_callback(&self) {
+        self.host.request_callback();
+    }
+
+    /// a Capture change, from the audio thread, a flush or the editor
+    pub fn set_capture(&self, on: bool) {
         let was = self.shared.armed.swap(on, Ordering::Relaxed);
         if on && !was {
             self.want_buffer.store(true, Ordering::Relaxed);
@@ -85,6 +121,24 @@ impl Plugin {
             self.want_take.store(true, Ordering::Relaxed);
             self.request_callback();
         }
+    }
+
+    /// the Capture button in the editor: as from the host, and the host told the parameter's new value
+    pub fn capture_from_editor(&self, on: bool) {
+        self.set_capture(on);
+        self.want_rescan.store(true, Ordering::Relaxed);
+        self.request_callback();
+    }
+
+    /// the editor's edits: kept in the document, the host told its project changed
+    pub fn edited(&self, project: &str, f0: &[f64]) {
+        let mut d = self.doc.lock().unwrap();
+        d.project = project.to_string();
+        if d.f0.len() != f0.len() {
+            d.f0 = f0.to_vec();
+        }
+        self.want_dirty.store(true, Ordering::Relaxed);
+        self.request_callback();
     }
 
     fn events(&self, list: *const clap_input_events) {
@@ -105,26 +159,67 @@ impl Plugin {
         }
     }
 
-    /// on the main thread: a buffer to capture into, or what was captured made the take
+    /// on the main thread: a buffer to capture into, or what was captured made the take; the host told of changes
     pub fn main_thread_work(&self) {
-        if self.want_buffer.swap(false, Ordering::Relaxed) && self.rate > 0.0 {
-            let n = (MAX_SECONDS * self.rate) as usize;
+        if self.want_buffer.swap(false, Ordering::Relaxed) && self.rate() > 0.0 {
+            let n = (MAX_SECONDS * self.rate()) as usize;
             *self.shared.capture.lock().unwrap() = Some(Capture { buf: vec![0.0; n], lo: 0, hi: 0 });
         }
         if self.want_take.swap(false, Ordering::Relaxed) {
             let c = self.shared.capture.lock().unwrap().take();
             if let Some(c) = c.filter(|c| c.hi > c.lo) {
                 let take = c.buf[c.lo..c.hi].to_vec();
-                let mut d = self.doc.lock().unwrap();
-                *d = Saved { rate: self.rate as u32, at: c.lo as u64, take: take.clone(), f0: Vec::new(), project: String::new() };
+                *self.doc.lock().unwrap() = Saved { rate: self.rate() as u32, at: c.lo as u64, take: take.clone(), f0: Vec::new(), project: String::new() };
+                self.take_gen.fetch_add(1, Ordering::Relaxed);
                 self.play(c.lo, Arc::new(take));
+                self.want_dirty.store(true, Ordering::Relaxed);
             }
         }
+        unsafe {
+            if self.want_dirty.swap(false, Ordering::Relaxed) {
+                if let Some(f) = self.host.ext::<clap_host_state>(CLAP_EXT_STATE).and_then(|s| s.mark_dirty) {
+                    f(self.host.0);
+                }
+            }
+            if self.want_rescan.swap(false, Ordering::Relaxed) {
+                if let Some(f) = self.host.ext::<clap_host_params>(CLAP_EXT_PARAMS).and_then(|s| s.rescan) {
+                    f(self.host.0, CLAP_PARAM_RESCAN_VALUES);
+                }
+            }
+        }
+        self.release();
     }
 
     /// what plays over the take's stretch from now on
     pub fn play(&self, at: usize, samples: Arc<Vec<f32>>) {
-        *self.shared.playback.lock().unwrap() = Some(Arc::new(Playback { at, samples }));
+        let p = Arc::new(Playback { at, samples });
+        self.kept.lock().unwrap().push(p.clone());
+        *self.current.lock().unwrap() = Some(p.clone());
+        *self.shared.playback.lock().unwrap() = Some(p);
+        self.release();
+    }
+
+    /// the buffers the audio thread has let go of, freed here (the current one stays)
+    fn release(&self) {
+        let cur = self.current.lock().unwrap().clone();
+        self.kept.lock().unwrap().retain(|k| Arc::strong_count(k) > 1 || cur.as_ref().is_some_and(|c| Arc::ptr_eq(c, k)));
+    }
+
+    /// the saved project rendered on its own thread (no window needed), then played
+    fn render_saved(self: &Arc<Self>) {
+        let me = self.clone();
+        std::thread::spawn(move || {
+            let (take, rate, f0, project, at) = {
+                let d = me.doc.lock().unwrap();
+                (d.take.clone(), d.rate, d.f0.clone(), d.project.clone(), d.at as usize)
+            };
+            if project.is_empty() || f0.is_empty() {
+                return;
+            }
+            if let Some(out) = pitch_editor::render_project(&take, rate, &f0, &project) {
+                me.play(at, Arc::new(out));
+            }
+        });
     }
 }
 
@@ -140,13 +235,13 @@ unsafe extern "C" fn destroy(p: *const clap_plugin) {
 
 unsafe extern "C" fn activate(p: *const clap_plugin, rate: f64, _min: u32, max: u32) -> bool {
     let s = this(p);
-    s.rate = rate;
+    s.inner.rate.store(rate.to_bits(), Ordering::Relaxed);
     s.scratch = vec![vec![0.0; max as usize]; 2];
-    s.engine = Some(Engine::new(s.shared.clone()));
-    // a take captured at another rate is not played (its samples would be off in time)
-    let d = s.doc.lock().unwrap();
-    if !d.take.is_empty() && d.rate as f64 == rate {
-        s.play(d.at as usize, Arc::new(d.take.clone()));
+    s.engine = Some(Engine::new(s.inner.shared.clone()));
+    // what played before (a take captured at another rate is not played: its samples would be off in time)
+    let (cur, take_rate) = (s.inner.current.lock().unwrap().clone(), s.inner.doc.lock().unwrap().rate);
+    if let (Some(c), true) = (cur, take_rate as f64 == rate) {
+        *s.inner.shared.playback.lock().unwrap() = Some(c);
     }
     true
 }
@@ -166,14 +261,14 @@ unsafe extern "C" fn reset(_: *const clap_plugin) {}
 unsafe extern "C" fn process(p: *const clap_plugin, pr: *const clap_process) -> clap_process_status {
     let s = this(p);
     let pr = &*pr;
-    s.events(pr.in_events);
+    s.inner.events(pr.in_events);
     let n = pr.frames_count as usize;
     let at = if pr.transport.is_null() {
         None
     } else {
         let t = &*pr.transport;
         let ok = t.flags & CLAP_TRANSPORT_IS_PLAYING != 0 && t.flags & CLAP_TRANSPORT_HAS_SECONDS_TIMELINE != 0;
-        ok.then(|| ((t.song_pos_seconds as f64 / CLAP_SECTIME_FACTOR as f64) * s.rate).round().max(0.0) as usize)
+        ok.then(|| ((t.song_pos_seconds as f64 / CLAP_SECTIME_FACTOR as f64) * s.inner.rate()).round().max(0.0) as usize)
     };
     if pr.audio_outputs_count == 0 || pr.audio_outputs.is_null() || n == 0 {
         return CLAP_PROCESS_CONTINUE;
@@ -215,13 +310,25 @@ unsafe extern "C" fn get_extension(_: *const clap_plugin, id: *const c_char) -> 
         &PARAMS as *const _ as *const c_void
     } else if id == CLAP_EXT_STATE {
         &STATE as *const _ as *const c_void
+    } else if id == CLAP_EXT_GUI {
+        &crate::gui::GUI as *const _ as *const c_void
     } else {
         std::ptr::null()
     }
 }
 
 unsafe extern "C" fn on_main_thread(p: *const clap_plugin) {
-    this(p).main_thread_work();
+    let s = this(p);
+    s.inner.main_thread_work();
+    if let Some(g) = &s.gui {
+        g.main_thread_callback();
+    }
+}
+
+/// the instance's editor window (for gui.rs)
+pub(crate) unsafe fn gui_of<'a>(p: *const clap_plugin) -> (&'a mut Option<crate::gui::Gui>, Arc<Inner>) {
+    let s = this(p);
+    (&mut s.gui, s.inner.clone())
 }
 
 // ---- audio ports
@@ -279,7 +386,7 @@ unsafe extern "C" fn params_value(p: *const clap_plugin, id: clap_id, value: *mu
     if id != CAPTURE {
         return false;
     }
-    *value = if this(p).shared.armed.load(Ordering::Relaxed) { 1.0 } else { 0.0 };
+    *value = if this(p).inner.shared.armed.load(Ordering::Relaxed) { 1.0 } else { 0.0 };
     true
 }
 
@@ -305,7 +412,7 @@ unsafe extern "C" fn params_from_text(_: *const clap_plugin, id: clap_id, text: 
 }
 
 unsafe extern "C" fn params_flush(p: *const clap_plugin, ins: *const clap_input_events, _out: *const clap_output_events) {
-    this(p).events(ins);
+    this(p).inner.events(ins);
 }
 
 static PARAMS: clap_plugin_params = clap_plugin_params {
@@ -320,7 +427,7 @@ static PARAMS: clap_plugin_params = clap_plugin_params {
 // ---- the state
 
 unsafe extern "C" fn state_save(p: *const clap_plugin, stream: *const clap_ostream) -> bool {
-    let bytes = this(p).doc.lock().unwrap().to_bytes();
+    let bytes = this(p).inner.doc.lock().unwrap().to_bytes();
     let Some(write) = (*stream).write else { return false };
     let mut at = 0;
     while at < bytes.len() {
@@ -348,11 +455,15 @@ unsafe extern "C" fn state_load(p: *const clap_plugin, stream: *const clap_istre
         bytes.extend_from_slice(&buf[..n as usize]);
     }
     let Some(saved) = Saved::from_bytes(&bytes) else { return false };
-    let s = this(p);
-    if !saved.take.is_empty() && (s.rate == 0.0 || saved.rate as f64 == s.rate) {
-        s.play(saved.at as usize, Arc::new(saved.take.clone()));
+    let inner = &this(p).inner;
+    let take = (!saved.take.is_empty()).then(|| (saved.at as usize, Arc::new(saved.take.clone())));
+    *inner.doc.lock().unwrap() = saved;
+    inner.take_gen.fetch_add(1, Ordering::Relaxed);
+    // the take plays at once; the render with the edits takes its place when ready
+    if let Some((at, x)) = take {
+        inner.play(at, x);
+        inner.render_saved();
     }
-    *s.doc.lock().unwrap() = saved;
     true
 }
 
@@ -391,14 +502,23 @@ unsafe extern "C" fn factory_create(_: *const clap_plugin_factory, host: *const 
             get_extension: Some(get_extension),
             on_main_thread: Some(on_main_thread),
         },
-        host,
-        shared: Arc::new(Shared::default()),
-        rate: 0.0,
+        inner: Arc::new(Inner {
+            shared: Arc::new(Shared::default()),
+            host: HostPtr(host),
+            doc: Mutex::new(Saved::default()),
+            take_gen: AtomicU64::new(0),
+            rate: AtomicU64::new(0f64.to_bits()),
+            current: Mutex::new(None),
+            kept: Mutex::new(Vec::new()),
+            want_buffer: AtomicBool::new(false),
+            want_take: AtomicBool::new(false),
+            want_dirty: AtomicBool::new(false),
+            want_rescan: AtomicBool::new(false),
+            models: models_dir(),
+        }),
         engine: None,
         scratch: Vec::new(),
-        want_buffer: AtomicBool::new(false),
-        want_take: AtomicBool::new(false),
-        doc: Mutex::new(Saved::default()),
+        gui: None,
     }));
     (*p).clap.plugin_data = p as *mut c_void;
     &(*p).clap
@@ -410,7 +530,21 @@ static FACTORY: clap_plugin_factory = clap_plugin_factory {
     create_plugin: Some(factory_create),
 };
 
-unsafe extern "C" fn entry_init(_path: *const c_char) -> bool {
+/// where the plug-in file is (given to the entry by the host)
+static PLUGIN_PATH: Mutex<String> = Mutex::new(String::new());
+
+/// the pitch model's folder: PE_MODELS, else `pitch-editor-models` beside the plug-in file
+fn models_dir() -> String {
+    std::env::var("PE_MODELS").unwrap_or_else(|_| {
+        let p = PLUGIN_PATH.lock().unwrap().clone();
+        std::path::Path::new(&p).parent().map(|d| d.join("pitch-editor-models").to_string_lossy().into_owned()).unwrap_or_default()
+    })
+}
+
+unsafe extern "C" fn entry_init(path: *const c_char) -> bool {
+    if !path.is_null() {
+        *PLUGIN_PATH.lock().unwrap() = CStr::from_ptr(path).to_string_lossy().into_owned();
+    }
     true
 }
 

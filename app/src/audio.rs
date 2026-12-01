@@ -63,7 +63,7 @@ impl Player {
 
     /// a short tone at this pitch (MIDI), over the playback if any; a new one cuts the last
     pub fn cue(&self, midi: f64) {
-        let t = tone(midi, self.device_rate as f64);
+        let t = crate::tone(midi, self.device_rate as f64);
         let mut s = self.shared.lock().unwrap();
         (s.cue, s.cue_at) = (Arc::new(t), 0);
     }
@@ -124,23 +124,6 @@ fn next_block(s: &mut Shared, out_rate: f64, frames: usize) -> Vec<f32> {
         .collect()
 }
 
-/// the cue: 0.35 s of a soft tone (a few harmonics, falling off), a 5 ms rise, an exponential fall, the last 20 ms
-/// faded to nothing; peak about -14 dBFS
-pub fn tone(midi: f64, rate: f64) -> Vec<f32> {
-    let hz = 440.0 * 2f64.powf((midi - 69.0) / 12.0);
-    let n = (0.35 * rate) as usize;
-    let (rise, fall) = (0.005 * rate, 0.02 * rate);
-    (0..n)
-        .map(|i| {
-            let t = i as f64 / rate;
-            let ph = 2.0 * std::f64::consts::PI * hz * t;
-            let v = ph.sin() + 0.35 * (2.0 * ph).sin() + 0.12 * (3.0 * ph).sin();
-            let env = (i as f64 / rise).min(1.0) * (-t * 6.0).exp() * ((n - i) as f64 / fall).min(1.0);
-            (0.2 * v / 1.47 * env) as f32
-        })
-        .collect()
-}
-
 // T::from_sample needs Sample in scope for some formats
 #[allow(dead_code)]
 fn _uses(_: impl Sample) {}
@@ -148,6 +131,7 @@ fn _uses(_: impl Sample) {}
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tone;
 
     #[test]
     fn the_buffer_read_at_the_devices_rate() {
