@@ -396,6 +396,7 @@ fn read_archive(b: &[u8]) -> Option<Vec<(String, String, Vec<f64>)>> {
 impl Archive {
     /// this document's modifications
     fn store(&self) -> Vec<u8> {
+        crate::gui::log("ara: store");
         let mine = self.shared.lock().unwrap().mine.clone();
         let m = model();
         let entries: Vec<_> = mine.iter().filter_map(|k| m.mods.get(k)).map(|md| (md.persistent.clone(), md.project.clone(), md.f0.clone())).collect();

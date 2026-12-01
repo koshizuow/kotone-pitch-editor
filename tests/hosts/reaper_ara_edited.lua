@@ -24,8 +24,11 @@ local function step()
   elseif now - t0 < 10 then
     reaper.defer(step)
   else
-    reaper.TrackFX_Show(tr, 0, 2)
-    reaper.Main_SaveProjectEx(0, dir .. "out/ara_edited_saved.rpp", 0); reaper.Main_OnCommand(40004, 0)
+    reaper.TrackFX_Show(tr, 0, 2); log("window closed")
+    reaper.Main_SaveProjectEx(0, dir .. "out/ara_edited_saved.rpp", 0); log("saved")
+    -- (saved to its own file too: a modified project brings up REAPER's save question on quitting, which waits)
+    reaper.Main_SaveProject(0, false)
+    reaper.Main_OnCommand(40004, 0)
   end
 end
 reaper.defer(step)

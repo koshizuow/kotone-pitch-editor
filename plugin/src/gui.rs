@@ -401,10 +401,12 @@ unsafe extern "C" fn create(p: *const clap_plugin, api: *const c_char, floating:
 }
 
 unsafe extern "C" fn destroy(p: *const clap_plugin) {
+    log("destroy");
     let (gui, _) = gui_of(p);
     if let Some(w) = gui.take().and_then(|g| g.window) {
         w.close();
     }
+    log("destroyed");
 }
 
 unsafe extern "C" fn set_scale(p: *const clap_plugin, scale: f64) -> bool {
@@ -494,6 +496,7 @@ unsafe extern "C" fn show(p: *const clap_plugin) -> bool {
 }
 
 unsafe extern "C" fn hide(p: *const clap_plugin) -> bool {
+    log("hide");
     let (gui, _) = gui_of(p);
     gui.as_ref().and_then(|g| g.window.as_ref()).is_some_and(|w| w.hide().is_ok())
 }
