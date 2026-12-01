@@ -39,6 +39,8 @@ Next: PSOLA and the pitch tracker in Rust, then the native editor, then the VST3
 
 `track/` (crate `pitch-track`): audio to f0 with RMVPE; the resampler, log mel and decoding in Rust, the network
 through ncnn (`NCNN_DIR`, an install prefix; models: `rmvpe.ncnn.param/.bin` from `tools/export_rmvpe_ncnn.py`).
+A shared ncnn is linked with an rpath (development); for a release, `tools/build_ncnn_static.sh NCNN_SOURCE PREFIX`
+makes a static CPU-only one and `NCNN_DIR=PREFIX cargo build --release` puts it into the program.
 `pe-f0 TAKE.wav MODEL_DIR OUT.f64 [THREADS]`, checked with `tests/compare_f0.py OUT.f64 PROTOTYPE_f0.npy`.
 
 `core/src/psola.rs`, `render.rs`: our own TD-PSOLA (pitch marks from the take's f0 track, two-Hann-half grains, cubic
@@ -49,8 +51,11 @@ made voice.
 
 `app/` (crate `pitch-editor`): the native window (egui / eframe), look C. `./run.sh TAKE.wav`. Tools 1 pitch,
 2 vibrato, 3 drift, 4 gain, 5 scissors, 6 push (a Gaussian push on the pitch; [ ] its width); X cut (Shift+X at the playhead), J join, R reset, arrows, Ctrl+Z, Space,
-B; a box by dragging on empty space. Playback: the default output through cpal (the playhead from the samples
+B; Home/End; Ctrl+0 fits the view to the selection, Ctrl+Shift+0 to everything; Up/Down a semitone (or the next note
+of the key), Alt 5 cents, Ctrl+Shift 1 cent; the right button opens the tools. A key can be chosen by hand for the snap
+(never guessed, nothing snaps everything). A piano key sounds when clicked, the dragged note at each semitone it
+reaches. A box by dragging on empty space. Playback: the default output through cpal (the playhead from the samples
 played; a new render is swapped in at the same place); Ctrl+S saves the project beside the take (TAKE.wav.pe.json, read again on
-opening), Ctrl+E exports TAKE_edited.wav (24-bit, the take's rate). Playback pipes the samples to `aplay` for now.
+opening), Ctrl+E exports TAKE_edited.wav (24-bit, the take's rate).
 `cargo test -p pitch-editor` drives the window by mouse and keys on a made take (egui_kittest). `tests/app_shot.sh TAKE.wav OUT.png` opens it on a virtual
 screen with a demo edit and checks the picture.
