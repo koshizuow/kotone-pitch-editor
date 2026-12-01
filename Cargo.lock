@@ -221,8 +221,6 @@ dependencies = [
 [[package]]
 name = "ara2-bridge-core"
 version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "13a3d7ec3432e0cf170c50c5e7cb30d67ee3cf2145f04b18de74bb919060b64a"
 dependencies = [
  "ara2-bridge-sys",
  "base64",
@@ -245,8 +243,6 @@ dependencies = [
 [[package]]
 name = "ara2-bridge-sys"
 version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6cf9d3c135a26222784f66636c6e6e21ae02ca16a482f5305e5e2719ded32f11"
 
 [[package]]
 name = "arboard"

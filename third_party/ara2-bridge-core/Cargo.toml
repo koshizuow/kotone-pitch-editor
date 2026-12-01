@@ -1,0 +1,17 @@
+[package]
+name = "ara2-bridge-core"
+version = "0.3.0"
+edition = "2021"
+rust-version = "1.82"
+description = "Shared safe types and dispatch infrastructure for ara2-bridge (at cbee810, see ../README.md)"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/entrepeneur4lyf/ara2-bridge"
+
+[dependencies]
+ara2-bridge-sys = { path = "../ara2-bridge-sys" }
+base64 = "0.22"
+bitflags = "2.4.0"
+crossbeam-queue = "0.3"
+parking_lot = "0.12"
+quick-xml = "0.41"
+thiserror = "2"
