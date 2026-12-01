@@ -258,3 +258,28 @@ fn a_saved_project_plays_rendered() {
         ((*p).destroy.unwrap())(p);
     }
 }
+
+/// the time `process` takes on denormal input against normal input (the validator's figure includes making its own
+/// denormal input); run in release: cargo test --release -p pitch-editor-plugin -- --ignored denormal --nocapture
+#[test]
+#[ignore]
+fn denormal_input_costs_nothing_extra() {
+    unsafe {
+        let p = make();
+        let time = |v: f32| {
+            let (mut l, mut r) = (vec![v; N], vec![-v; N]);
+            let t = std::time::Instant::now();
+            for b in 0..20000 {
+                l.iter_mut().for_each(|x| *x = v);
+                r.iter_mut().for_each(|x| *x = -v);
+                block(p, &mut l, &mut r, Some((b * N) as f64 / RATE), None);
+            }
+            t.elapsed().as_secs_f64()
+        };
+        let (a, b) = (time(0.25), time(f32::MIN_POSITIVE / 3.0));
+        let (a, b) = ((a + time(0.25)) / 2.0, (b + time(f32::MIN_POSITIVE / 3.0)) / 2.0);
+        eprintln!("normal {:.1} ms, denormal {:.1} ms: {:.2}x", a * 1e3, b * 1e3, b / a);
+        assert!(b / a < 1.3);
+        ((*p).destroy.unwrap())(p);
+    }
+}

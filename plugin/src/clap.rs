@@ -259,6 +259,40 @@ unsafe extern "C" fn stop_processing(_: *const clap_plugin) {}
 unsafe extern "C" fn reset(_: *const clap_plugin) {}
 
 unsafe extern "C" fn process(p: *const clap_plugin, pr: *const clap_process) -> clap_process_status {
+    // denormals flushed to zero while processing (they make every operation on them slow), the host's mode restored
+    let _ftz = Ftz::on();
+    process_block(p, pr)
+}
+
+/// flush-to-zero and denormals-are-zero for the scope (x86; elsewhere nothing)
+struct Ftz(#[allow(dead_code)] u32);
+
+impl Ftz {
+    #[allow(deprecated)]
+    fn on() -> Ftz {
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            use std::arch::x86_64::{_mm_getcsr, _mm_setcsr};
+            let old = _mm_getcsr();
+            _mm_setcsr(old | 0x8040);
+            return Ftz(old);
+        }
+        #[allow(unreachable_code)]
+        Ftz(0)
+    }
+}
+
+impl Drop for Ftz {
+    #[allow(deprecated)]
+    fn drop(&mut self) {
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            std::arch::x86_64::_mm_setcsr(self.0);
+        }
+    }
+}
+
+unsafe fn process_block(p: *const clap_plugin, pr: *const clap_process) -> clap_process_status {
     let s = this(p);
     let pr = &*pr;
     s.inner.events(pr.in_events);
