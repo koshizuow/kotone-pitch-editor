@@ -357,6 +357,13 @@ impl App {
                 break;
             }
         }
+        // the symbols (▶ ❚ ♯ ♭) where the Chinese font has none (Windows' JhengHei)
+        if let Ok(bytes) = std::fs::read("C:\\Windows\\Fonts\\seguisym.ttf") {
+            fonts.font_data.insert("symbols".into(), egui::FontData::from_owned(bytes).into());
+            for fam in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+                fonts.families.entry(fam).or_default().push("symbols".into());
+            }
+        }
         ctx.set_fonts(fonts);
         let mut v = egui::Visuals::dark();
         v.panel_fill = PANEL;
