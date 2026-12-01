@@ -159,11 +159,19 @@ impl Inner {
         }
     }
 
-    /// on the main thread: a buffer to capture into, or what was captured made the take; the host told of changes
+    /// a buffer to capture into, ready before Capture is turned on (an offline render keeps the main thread busy
+    /// until it ends: asking for one then would come too late). Ten minutes; the pages are only taken as written.
+    fn ready_buffer(&self) {
+        let mut c = self.shared.capture.lock().unwrap();
+        if c.is_none() && self.rate() > 0.0 {
+            *c = Some(Capture { buf: vec![0.0; (MAX_SECONDS * self.rate()) as usize], lo: 0, hi: 0 });
+        }
+    }
+
+    /// on the main thread: what was captured made the take (and a fresh buffer readied); the host told of changes
     pub fn main_thread_work(&self) {
-        if self.want_buffer.swap(false, Ordering::Relaxed) && self.rate() > 0.0 {
-            let n = (MAX_SECONDS * self.rate()) as usize;
-            *self.shared.capture.lock().unwrap() = Some(Capture { buf: vec![0.0; n], lo: 0, hi: 0 });
+        if self.want_buffer.swap(false, Ordering::Relaxed) {
+            self.ready_buffer();
         }
         if self.want_take.swap(false, Ordering::Relaxed) {
             let c = self.shared.capture.lock().unwrap().take();
@@ -174,6 +182,7 @@ impl Inner {
                 self.play(c.lo, Arc::new(take));
                 self.want_dirty.store(true, Ordering::Relaxed);
             }
+            self.ready_buffer();
         }
         unsafe {
             if self.want_dirty.swap(false, Ordering::Relaxed) {
@@ -238,6 +247,7 @@ unsafe extern "C" fn activate(p: *const clap_plugin, rate: f64, _min: u32, max: 
     s.inner.rate.store(rate.to_bits(), Ordering::Relaxed);
     s.scratch = vec![vec![0.0; max as usize]; 2];
     s.engine = Some(Engine::new(s.inner.shared.clone()));
+    s.inner.ready_buffer();
     // what played before (a take captured at another rate is not played: its samples would be off in time)
     let (cur, take_rate) = (s.inner.current.lock().unwrap().clone(), s.inner.doc.lock().unwrap().rate);
     if let (Some(c), true) = (cur, take_rate as f64 == rate) {

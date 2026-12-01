@@ -171,8 +171,8 @@ fn captured_played_saved_and_loaded() {
         let (mut l, mut r) = (vec![0.0; N], vec![0.0; N]);
         block(p, &mut l, &mut r, None, Some(capture(false)));
         ((*p).on_main_thread.unwrap())(p);
-        // the first block came before the buffer: the take starts with the second
-        let first = start + N;
+        // the buffer was ready from activate: the take starts with the first block
+        let first = start;
         // played again over the same stretch: the take in place of the track (here: the track as captured, mono)
         let mut heard = Vec::new();
         for b in 0..blocks + 2 {

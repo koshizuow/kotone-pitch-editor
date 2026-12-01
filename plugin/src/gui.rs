@@ -13,6 +13,17 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 const DEFAULT: (u32, u32) = (1200, 700);
+
+/// PE_LOG=FILE: the window's calls from the host and their results, appended (for finding out what a host does)
+pub fn log(msg: &str) {
+    if let Some(f) = std::env::var_os("PE_LOG") {
+        use std::io::Write;
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(f) {
+            let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
+            let _ = writeln!(f, "{t:.3} {msg}");
+        }
+    }
+}
 const MIN: (u32, u32) = (640, 400);
 
 #[cfg(target_os = "linux")]
@@ -98,12 +109,16 @@ impl Editor {
 
 impl egui_baseview::App for Editor {
     fn build(&mut self, ctx: egui::Context, _frame: &mut egui_baseview::Frame) -> Result<(), baseview::HandlerError> {
+        log("editor built");
         self.ctx = Some(ctx);
         Ok(())
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut egui_baseview::Frame) {
         let ctx = ui.ctx().clone();
+        if self.gen == u64::MAX {
+            log(&format!("first frame {:?}", ctx.content_rect()));
+        }
         let g = self.inner.take_gen.load(Ordering::Relaxed);
         if g != self.gen || (self.app.is_none() && self.gen == u64::MAX) {
             self.gen = g;
@@ -196,6 +211,7 @@ unsafe extern "C" fn create(p: *const clap_plugin, api: *const c_char, floating:
     }
     let (gui, _) = gui_of(p);
     *gui = Some(Gui { window: None, size: DEFAULT });
+    log(&format!("create {:?} floating {floating}", CStr::from_ptr(api)));
     true
 }
 
@@ -206,7 +222,8 @@ unsafe extern "C" fn destroy(p: *const clap_plugin) {
     }
 }
 
-unsafe extern "C" fn set_scale(_: *const clap_plugin, _scale: f64) -> bool {
+unsafe extern "C" fn set_scale(_: *const clap_plugin, scale: f64) -> bool {
+    log(&format!("set_scale {scale}"));
     // (baseview reads the system's scale)
     false
 }
@@ -215,6 +232,7 @@ unsafe extern "C" fn get_size(p: *const clap_plugin, w: *mut u32, h: *mut u32) -
     let (gui, _) = gui_of(p);
     let (a, b) = gui.as_ref().map_or(DEFAULT, |g| g.size);
     (*w, *h) = (a, b);
+    log(&format!("get_size {a}x{b}"));
     true
 }
 
@@ -234,6 +252,7 @@ unsafe extern "C" fn adjust_size(_: *const clap_plugin, w: *mut u32, h: *mut u32
 
 unsafe extern "C" fn set_size(p: *const clap_plugin, w: u32, h: u32) -> bool {
     let (gui, _) = gui_of(p);
+    log(&format!("set_size {w}x{h}"));
     let Some(g) = gui.as_mut() else { return false };
     g.size = (w.max(MIN.0), h.max(MIN.1));
     if let Some(win) = &g.window {
@@ -249,7 +268,9 @@ unsafe extern "C" fn set_parent(p: *const clap_plugin, window: *const clap_windo
     let settings = egui_baseview::EguiWindowSettings::new().with_title("Pitch Editor").with_size(PhysicalSize::new(g.size.0, g.size.1)).with_resizable(true).with_parent(&parent);
     let host = baseview::host::Host::new().with_main_thread(Caller(inner.host));
     let editor = Editor { inner, app: None, gen: u64::MAX, ctx: None };
-    match egui_baseview::EguiWindow::create_with_host(settings, editor, Some(host)) {
+    let r = egui_baseview::EguiWindow::create_with_host(settings, editor, Some(host));
+    log(&format!("set_parent {raw:?} size {:?}: {:?}", g.size, r.as_ref().map(|w| w.size())));
+    match r {
         Ok(w) => {
             g.window = Some(w);
             true
@@ -266,7 +287,9 @@ unsafe extern "C" fn suggest_title(_: *const clap_plugin, _: *const c_char) {}
 
 unsafe extern "C" fn show(p: *const clap_plugin) -> bool {
     let (gui, _) = gui_of(p);
-    gui.as_ref().and_then(|g| g.window.as_ref()).is_some_and(|w| w.show().is_ok())
+    let r = gui.as_ref().and_then(|g| g.window.as_ref()).map(|w| w.show());
+    log(&format!("show: {r:?}"));
+    r.is_some_and(|r| r.is_ok())
 }
 
 unsafe extern "C" fn hide(p: *const clap_plugin) -> bool {
