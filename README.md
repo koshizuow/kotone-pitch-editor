@@ -69,14 +69,19 @@ does). The same file is a VST3 plug-in (clap-wrapper).
 ARA 2 (`plugin/src/ara.rs`): in a DAW with ARA the plug-in reads the track's audio itself, with no capture: bound as
 playback renderer it plays the regions the DAW assigns it in place of the track. The window edits an audio
 modification (the whole source as the take): the one of the DAW's selection, else one this instance plays, or chosen
-from the menu in the strip when there are several; its render plays wherever its regions play. The edits are kept in
+from the menu in the strip when there are several (those of the instance's own project: a DAW can have several
+open); each finished render plays wherever its regions play, the editor playing or not. Undo is the window's own:
+its history is kept with the modification while the window is closed. REAPER's undo leaves ARA edits alone (it keeps
+minimal undo states for ARA plug-ins, as Celemony advises for Melodyne). The edits are kept in
 the DAW's project through the ARA archive (each modification by the ID the DAW gives it; REAPER's ID is the file as
 the project refers to it, so a moved project is matched by the file's name) and rendered again on loading. The
 document model is ara2-bridge's (`third_party/`, see its README); the VST3 gets ARA through clap-wrapper. REAPER on
 Linux uses ARA for VST3 only. Checked with Celemony's ARATestHost (`tests/hosts/aratesthost.sh`: all twelve test
 cases) and in REAPER (`tests/hosts/reaper.sh ara`: two regions, one trimmed and moved, equal to the take sample for
 sample; `ara_edited`: an edit put in the archive by `ara_archive.py`, rendered as make_state's expected render, the
-project opened where it was saved and moved; `check_ara.py` compares). Not yet: time stretching, starting the host's
+project opened where it was saved and moved; `ara_tabs`: two projects open, the menu of one; `ara_reopen`: an edit
+in the editor heard in REAPER's render, undone after the window was closed and opened again; `ara_undo`: REAPER's
+own undo measured; `check_ara.py` compares). Not yet: time stretching, starting the host's
 transport from the editor.
 
 `app/` (crate `kotone`): the native window (egui / eframe), look C. `./run.sh TAKE.wav`. Tools 1 pitch,

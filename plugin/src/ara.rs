@@ -55,6 +55,8 @@ struct Modification {
     doc: usize,
     /// how the DAW is told its content changed: the document's update queue and the modification's handle there
     notify: Option<(UpdateEmitter, ara2_bridge_core::RawHandle)>,
+    /// the editor's undo and redo lists while its window is closed, and the generation they belong to
+    history: Option<(u64, kotone::History)>,
 }
 
 #[derive(Clone, Copy)]
@@ -263,7 +265,7 @@ impl AudioModifications for Doc {
         // edits read from an archive before this modification existed
         let (project, f0) = take_pending(&mut self.shared.lock().unwrap().pending, &persistent).unwrap_or_default();
         crate::gui::log(&format!("ara: modification {k:#x} {persistent:?} of {source:#x} in document {:x}, edits from an archive: {}", self.id(), !project.is_empty()));
-        model().mods.insert(k, Modification { source, persistent, project, f0, render: None, gen: 0, doc: self.id(), notify: self.updates.clone().zip(context.object_handle()) });
+        model().mods.insert(k, Modification { source, persistent, project, f0, render: None, gen: 0, doc: self.id(), notify: self.updates.clone().zip(context.object_handle()), history: None });
         self.keep(k);
         render_pending();
         Ok(k)
@@ -556,6 +558,18 @@ fn tell_host(md: &Modification) {
         let r = e.mark_modification(*h, None, ContentUpdateScopes::TIMING_REMAINS_UNCHANGED, UpdateOrigin::Application);
         crate::gui::log(&format!("ara: content change queued: {r:?}"));
     }
+}
+
+/// the editor's undo and redo lists kept while its window is closed (for edits of this generation)
+pub fn keep_history(k: u64, gen: u64, h: kotone::History) {
+    if let Some(md) = model().mods.get_mut(&k) {
+        md.history = Some((gen, h));
+    }
+}
+
+/// the lists kept for a modification, if its edits are still of the generation they were kept for
+pub fn history(k: u64, gen: u64) -> Option<kotone::History> {
+    model().mods.get(&k).and_then(|md| md.history.as_ref().filter(|h| h.0 == gen && md.gen == gen).map(|h| h.1.clone()))
 }
 
 /// tests (PE_ARA_TEST_EDIT): edits set from outside the editor, rendered here, as if the user had made them
@@ -943,7 +957,7 @@ mod tests {
             let mut m = model();
             for (s, md, doc, name) in [(0xa1, 0xa2, doc_a, "a.wav"), (0xb1, 0xb2, doc_b, "b.wav")] {
                 m.sources.insert(s, Source { name: name.into(), rate: 48000.0, channels: 1, len: 0, samples: None });
-                m.mods.insert(md, Modification { source: s, persistent: name.into(), project: String::new(), f0: vec![], render: None, gen: 0, doc, notify: None });
+                m.mods.insert(md, Modification { source: s, persistent: name.into(), project: String::new(), f0: vec![], render: None, gen: 0, doc, notify: None, history: None });
             }
             m.regions.insert(0xa3, Region { modification: 0xa2, start_mod: 0.0, dur_mod: 1.0, start_play: 0.0, dur_play: 1.0 });
         }

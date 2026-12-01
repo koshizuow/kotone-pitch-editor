@@ -20,6 +20,10 @@
 #   parameter") holds no ARA data: it keeps minimal undo states for ARA plug-ins (checked and greyed in the FX
 #   window's compatibility settings) and asks for no archive on undo, content change notified or not. Edits are
 #   undone in Kotone's own window, as Celemony advises for Melodyne in REAPER.
+# ara_reopen: as ara, the window open; with PE_ARA_TEST_EDIT=STATE PE_ARA_TEST_EDIT_IN_EDITOR=1 PE_ARA_TEST_UNDO=1 the
+#   plug-in makes the edit in the editor, REAPER renders (out/r_edited.wav: make_state's render, heard without the
+#   editor playing), the window is closed and opened again, one step is undone there (its undo history kept) and
+#   REAPER renders again (out/r_undone.wav: the take). Ended at out/ara_reopen.done.
 set -e
 D=${PE_TEST_DIR:?}; RP=${REAPER_DIR:?}; here=$(dirname "$(realpath "$0")")
 mkdir -p "$D/cfg" "$D/out"; rm -f "$D/out/$1.done"; [ -f "$D/cfg/reaper.ini" ] || printf '[REAPER]\n' > "$D/cfg/reaper.ini"

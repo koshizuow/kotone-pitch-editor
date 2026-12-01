@@ -128,6 +128,9 @@ impl Output for AraOutput {
 }
 
 /// the editor on the window's thread; it is made there (in `ui`) and stays there
+/// (tests) PE_ARA_TEST_EDIT applied: once per process, not again when the window is opened again
+static TEST_EDITED: AtomicBool = AtomicBool::new(false);
+
 struct NotSent(App);
 // Safety: the App is created, used and dropped on the window's thread only; the Editor is moved to that thread
 // before it holds one (the field is None until then).
@@ -150,7 +153,8 @@ struct Editor {
     ara_chosen: Option<u64>,
     /// what the clip menu listed last (logged when it changes)
     ara_menu: String,
-    ara_test_edited: bool,
+    /// (tests) the editor was opened again with its undo history
+    ara_history_back: bool,
 }
 
 impl Editor {
@@ -176,6 +180,7 @@ impl Editor {
     fn follow_ara(&mut self, ctx: &egui::Context) {
         let want = self.ara_chosen.filter(|k| crate::ara::generation(*k).is_some()).or_else(|| self.inner.renderer.suggested());
         let Some(k) = want else {
+            self.keep_history();
             self.app = None;
             self.ara_open = None;
             return;
@@ -183,20 +188,35 @@ impl Editor {
         let gen = crate::ara::generation(k).unwrap_or(0);
         if self.ara_open == Some((k, gen)) && self.app.is_some() {
             // tests: PE_ARA_TEST_EDIT=STATE (a saved state's project and f0) applied once, a while after opening
-            if self.frames > 60 && !self.ara_test_edited {
+            // (PE_ARA_TEST_EDIT_IN_EDITOR: made in the editor instead, as the user would; PE_ARA_TEST_UNDO: once the
+            // window was opened again with its undo history, one step undone there)
+            if self.frames > 60 && !TEST_EDITED.load(Ordering::Relaxed) {
                 if let Some(saved) = std::env::var_os("PE_ARA_TEST_EDIT").and_then(|f| std::fs::read(f).ok()).and_then(|b| crate::state::Saved::from_bytes(&b)) {
-                    self.ara_test_edited = true;
-                    crate::ara::test_edit(k, &saved.project, &saved.f0);
-                    self.inner.mark_dirty();
-                    log(&format!("ara: test edit applied to {k:#x}"));
+                    let done = if std::env::var_os("PE_ARA_TEST_EDIT_IN_EDITOR").is_some() {
+                        self.app.as_mut().is_some_and(|a| a.0.edit(&saved.project))
+                    } else {
+                        crate::ara::test_edit(k, &saved.project, &saved.f0);
+                        self.inner.mark_dirty();
+                        true
+                    };
+                    if done {
+                        TEST_EDITED.store(true, Ordering::Relaxed);
+                        log(&format!("ara: test edit applied to {k:#x}"));
+                    }
                 }
+            }
+            if self.ara_history_back && std::env::var_os("PE_ARA_TEST_UNDO").is_some() && self.app.as_mut().is_some_and(|a| a.0.undo()) {
+                self.ara_history_back = false;
+                log(&format!("ara: test undo applied to {k:#x}"));
             }
             return;
         }
         let Some(take) = crate::ara::take(k) else {
+            self.keep_history();
             self.app = None;
             return;
         };
+        self.keep_history();
         log(&format!("ara: editor on {k:#x} gen {gen}"));
         self.ara_open = Some((k, gen));
         let x = take.samples.iter().map(|v| *v as f64).collect::<Vec<f64>>();
@@ -208,7 +228,33 @@ impl Editor {
             hook.mark_dirty();
         });
         let open_output = Box::new(move || Ok(Box::new(AraOutput { inner: out.clone(), modification: k }) as Box<dyn Output>));
-        self.app = Some(NotSent(App::new(ctx, source, self.inner.models.clone(), open_output, Some(on_change))));
+        let mut app = App::new(ctx, source, self.inner.models.clone(), open_output, Some(on_change));
+        app.live_output();
+        // the undo and redo lists from when this take's window was last open
+        if let Some(h) = crate::ara::history(k, gen) {
+            log(&format!("ara: undo history of {k:#x} back"));
+            app.set_history(h);
+            self.ara_history_back = true;
+        }
+        self.app = Some(NotSent(app));
+    }
+
+    /// ARA: the open editor's last render handed over, its undo and redo lists kept with its modification for when it
+    /// is opened again
+    fn keep_history(&mut self) {
+        if let (Some((k, gen)), Some(NotSent(app))) = (self.ara_open, &mut self.app) {
+            app.finish_renders();
+            let h = app.history();
+            if !h.is_empty() {
+                crate::ara::keep_history(k, gen, h);
+            }
+        }
+    }
+}
+
+impl Drop for Editor {
+    fn drop(&mut self) {
+        self.keep_history();
     }
 }
 
@@ -487,7 +533,7 @@ unsafe extern "C" fn set_parent(p: *const clap_plugin, window: *const clap_windo
     // (zoomed by the host's scale from the start, the system's scale taken as 1: corrected on the first frame if not)
     let settings = egui_baseview::EguiWindowSettings::new().with_title("Kotone").with_size(PhysicalSize::new(pw, ph)).with_resizable(true).with_parent(&parent).with_zoom_factor(g.scale() as f32);
     let host = baseview::host::Host::new().with_main_thread(Caller(inner.host));
-    let editor = Editor { frames: 0, lang: kotone::settings().lang, inner, app: None, gen: u64::MAX, ctx: None, scale: g.scale.clone(), pending: g.pending.clone(), ara_open: None, ara_chosen: None, ara_menu: String::new(), ara_test_edited: false };
+    let editor = Editor { frames: 0, lang: kotone::settings().lang, inner, app: None, gen: u64::MAX, ctx: None, scale: g.scale.clone(), pending: g.pending.clone(), ara_open: None, ara_chosen: None, ara_menu: String::new(), ara_history_back: false };
     let r = egui_baseview::EguiWindow::create_with_host(settings, editor, Some(host));
     log(&format!("set_parent {raw:?} size {pw}x{ph} scale {}: {:?}", g.scale(), r.as_ref().map(|w| w.size())));
     match r {

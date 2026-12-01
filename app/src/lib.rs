@@ -175,6 +175,19 @@ impl Renderer {
     }
 }
 
+/// The undo and redo lists, kept by a host while the window is closed (only for the same edits it was taken from)
+#[derive(Clone, Default)]
+pub struct History {
+    undo: Vec<(Vec<Note>, Vec<Bump>)>,
+    redo: Vec<(Vec<Note>, Vec<Bump>)>,
+}
+
+impl History {
+    pub fn is_empty(&self) -> bool {
+        self.undo.is_empty() && self.redo.is_empty()
+    }
+}
+
 pub struct App {
     name: String,
     take: Option<Take>,
@@ -201,6 +214,8 @@ pub struct App {
     ppn: f64,
     undo: Vec<(Vec<Note>, Vec<Bump>)>,
     redo: Vec<(Vec<Note>, Vec<Bump>)>,
+    /// the output plays every finished render (not only while the editor plays): see live_output
+    live: bool,
     bumps: Vec<Bump>,
     sel_bump: Option<usize>,
     /// the width new bumps get (frames; [ and ] change it, and the selected bump's)
@@ -477,6 +492,7 @@ impl App {
             ppn: 18.0,
             undo: Vec::new(),
             redo: Vec::new(),
+            live: false,
             bumps: Vec::new(),
             sel_bump: None,
             bump_sigma: 8.0,
@@ -526,10 +542,17 @@ impl App {
                 }
             }
             self.rend32 = std::sync::Arc::new(f32s);
-            if gen == r.gen {
+            let finished = gen == r.gen;
+            if finished {
                 // done: nothing to say (how many stretches and how long: the log's, not the user's)
                 let _ = (redone, ms);
                 self.status.clear();
+            }
+            // an output that plays the render wherever the host plays it (a DAW's ARA): every finished render to it
+            if finished && self.live && self.play.is_none() && self.open_player() {
+                if let Some(p) = &self.player {
+                    p.swap(self.rend32.clone());
+                }
             }
             // playing on, with the new render from the same place
             if let (Some(_), Some(p), false) = (&self.play, &self.player, self.listen_take) {
@@ -914,6 +937,52 @@ impl App {
         self.t0 = ((a + b) / 2.0 - w / self.pps / 2.0).max(0.0);
         self.ppn = (h / (hi - lo + 4.0)).clamp(4.0, 60.0);
         self.top = (hi + lo) / 2.0 + h / self.ppn / 2.0;
+    }
+
+    /// the output plays the render wherever its host plays (a DAW's ARA): each finished render is handed to it, not
+    /// only while the editor plays
+    pub fn live_output(&mut self) {
+        self.live = true;
+    }
+
+    /// waits for the render of the latest edit and hands it over (a window about to close keeps no edit unheard)
+    pub fn finish_renders(&mut self) {
+        self.take_renders(true);
+    }
+
+    /// an edit from outside the window (a project's notes and bumps), made as the user would: undoable, rendered,
+    /// reported; false while the take is not ready or the project does not read
+    pub fn edit(&mut self, project: &str) -> bool {
+        if self.take.is_none() {
+            return false;
+        }
+        let (notes, bumps) = (self.notes.clone(), self.bumps.clone());
+        if !self.apply_project(project) {
+            return false;
+        }
+        self.dirty = true;
+        self.undo.push((notes, bumps));
+        self.redo.clear();
+        self.render();
+        true
+    }
+
+    /// one step undone, as by the undo button; false: nothing to undo (or the take is not ready)
+    pub fn undo(&mut self) -> bool {
+        if self.take.is_none() || self.undo.is_empty() {
+            return false;
+        }
+        self.undo_step();
+        true
+    }
+
+    /// the undo and redo lists, to be handed back with set_history when the same edits are opened again
+    pub fn history(&self) -> History {
+        History { undo: self.undo.clone(), redo: self.redo.clone() }
+    }
+
+    pub fn set_history(&mut self, h: History) {
+        (self.undo, self.redo) = (h.undo, h.redo);
     }
 
     fn undo_step(&mut self) {
@@ -1688,9 +1757,21 @@ mod tests {
         assert!(headless.len() == shown.len() && worst < 1e-6, "without a window: {worst}");
         assert!(render_project(&xs, rate, &f0, "{}").is_none() && render_project(&xs, rate, &f0[..10], &json).is_none());
         let notes = h.state().notes.clone();
+        let before = h.state().history();
+        assert_eq!(before.undo.len(), 1);
         drop(h);
-        let h2 = open_audio(Some(json), Default::default());
+        let mut h2 = open_audio(Some(json), Default::default());
         assert_eq!(h2.state().notes, notes, "opened again with its project");
+        // its undo history handed back (a DAW's window closed and opened again): the drag undone there
+        h2.state_mut().set_history(before);
+        assert!(h2.state_mut().undo());
+        assert!(h2.state().notes.iter().all(|n| n.shift == 0.0), "undone after opening again");
+        assert!(!h2.state_mut().undo(), "nothing more to undo");
+        // and an edit from outside, undoable
+        let edited = project_json(&notes, &[], None);
+        assert!(h2.state_mut().edit(&edited));
+        assert_eq!(h2.state().notes, notes);
+        assert!(h2.state_mut().undo() && h2.state().notes.iter().all(|n| n.shift == 0.0));
     }
 
     #[test]
