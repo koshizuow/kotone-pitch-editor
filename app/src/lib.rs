@@ -190,8 +190,9 @@ pub struct App {
     scale: Option<Scale>,
     /// middle C named C3 (Yamaha, Cubase) instead of C4; kept in the settings
     middle_c3: bool,
-    /// the words' language (the settings, else the system's)
+    /// the words' language (the settings, else the system's) and the typeface
     lang: Lang,
+    face: Face,
     listen_take: bool,
     // the view: seconds at the left edge, px per second, MIDI at the top, px per semitone
     t0: f64,
@@ -278,18 +279,87 @@ fn note_name(m: i64, c3: bool) -> String {
     format!("{}{}", NAMES[m.rem_euclid(12) as usize], m.div_euclid(12) - if c3 { 2 } else { 1 })
 }
 
-/// the settings kept between runs: middle C as C3, and the language (the system's when not chosen)
-pub fn settings() -> (bool, Lang) {
-    let v = std::fs::read_to_string(settings_file()).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()).unwrap_or_default();
-    (v["middle_c"].as_str() == Some("C3"), v["lang"].as_str().and_then(Lang::from_code).unwrap_or_else(Lang::system))
+/// The typefaces built in (app/fonts, both unmodified under the SIL Open Font License; user 2026-12-01: both, chosen in
+/// the settings with the language)
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Face {
+    /// Source Han Sans TW (思源黑體): plain, clear when small
+    Sans,
+    /// jf open huninn (粉圓): rounded
+    Rounded,
 }
 
-fn save_settings(c3: bool, lang: Lang) {
+static SOURCE_HAN_SANS: &[u8] = include_bytes!("../fonts/SourceHanSansTW-Regular.otf");
+static OPEN_HUNINN: &[u8] = include_bytes!("../fonts/jf-openhuninn-2.1.ttf");
+
+impl Face {
+    pub fn code(self) -> &'static str {
+        match self {
+            Face::Sans => "sans",
+            Face::Rounded => "rounded",
+        }
+    }
+}
+
+/// The settings kept between runs (not the project's)
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Settings {
+    /// middle C named C3
+    pub c3: bool,
+    /// the words' language (the system's when not chosen)
+    pub lang: Lang,
+    pub face: Face,
+}
+
+pub fn settings() -> Settings {
+    let v = std::fs::read_to_string(settings_file()).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()).unwrap_or_default();
+    Settings {
+        c3: v["middle_c"].as_str() == Some("C3"),
+        lang: v["lang"].as_str().and_then(Lang::from_code).unwrap_or_else(Lang::system),
+        face: if v["font"].as_str() == Some("rounded") { Face::Rounded } else { Face::Sans },
+    }
+}
+
+fn save_settings(s: Settings) {
     let f = settings_file();
     if let Some(d) = f.parent() {
         let _ = std::fs::create_dir_all(d);
     }
-    let _ = std::fs::write(&f, format!("{{\"middle_c\":\"{}\",\"lang\":\"{}\"}}\n", if c3 { "C3" } else { "C4" }, lang.code()));
+    let _ = std::fs::write(&f, format!("{{\"middle_c\":\"{}\",\"lang\":\"{}\",\"font\":\"{}\"}}\n", if s.c3 { "C3" } else { "C4" }, s.lang.code(), s.face.code()));
+}
+
+/// The chosen typeface first for the words (and after egui's own monospace for the numbers), the system's Chinese font
+/// and symbols after it for anything it lacks
+pub fn install_fonts(ctx: &egui::Context, face: Face) {
+    let mut fonts = egui::FontDefinitions::default();
+    let bytes = match face {
+        Face::Sans => SOURCE_HAN_SANS,
+        Face::Rounded => OPEN_HUNINN,
+    };
+    fonts.font_data.insert("face".into(), egui::FontData::from_static(bytes).into());
+    fonts.families.entry(egui::FontFamily::Proportional).or_default().insert(0, "face".into());
+    fonts.families.entry(egui::FontFamily::Monospace).or_default().push("face".into());
+    let mut fallback = |name: &str, path: &str, index: u32| {
+        if let Ok(b) = std::fs::read(path) {
+            let mut data = egui::FontData::from_owned(b);
+            data.index = index;
+            fonts.font_data.insert(name.into(), data.into());
+            for fam in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+                fonts.families.entry(fam).or_default().push(name.into());
+            }
+            true
+        } else {
+            false
+        }
+    };
+    for (p, index) in [("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", 3), ("/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc", 3), ("C:\\Windows\\Fonts\\msjh.ttc", 0)] {
+        if fallback("cjk", p, index) {
+            break;
+        }
+    }
+    // the symbols (▶ ❚ ♯ ♭) where neither has them (Windows)
+    fallback("symbols", "C:\\Windows\\Fonts\\seguisym.ttf", 0);
+    ctx.set_fonts(fonts);
 }
 
 /// the settings kept between runs (not the project's): where they are written, unless PE_SETTINGS says
@@ -364,27 +434,7 @@ fn analyse(name: &str, x: Vec<f64>, rate: u32, models: &str, f0: Option<Vec<f64>
 
 impl App {
     pub fn new(ctx: &egui::Context, source: Source, models: String, open_output: OpenOutput, on_change: Option<OnChange>) -> App {
-        // a font with the Chinese glyphs, from the system
-        let mut fonts = egui::FontDefinitions::default();
-        for (p, index) in [("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", 3), ("/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc", 3), ("C:\\Windows\\Fonts\\msjh.ttc", 0)] {
-            if let Ok(bytes) = std::fs::read(p) {
-                let mut data = egui::FontData::from_owned(bytes);
-                data.index = index;
-                fonts.font_data.insert("cjk".into(), data.into());
-                for fam in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
-                    fonts.families.entry(fam).or_default().push("cjk".into());
-                }
-                break;
-            }
-        }
-        // the symbols (▶ ❚ ♯ ♭) where the Chinese font has none (Windows' JhengHei)
-        if let Ok(bytes) = std::fs::read("C:\\Windows\\Fonts\\seguisym.ttf") {
-            fonts.font_data.insert("symbols".into(), egui::FontData::from_owned(bytes).into());
-            for fam in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
-                fonts.families.entry(fam).or_default().push("symbols".into());
-            }
-        }
-        ctx.set_fonts(fonts);
+        install_fonts(ctx, settings().face);
         let mut v = egui::Visuals::dark();
         v.panel_fill = PANEL;
         v.override_text_color = Some(TEXT);
@@ -417,8 +467,9 @@ impl App {
             tool: Tool::Pitch,
             snap: true,
             scale: None,
-            middle_c3: settings().0,
-            lang: settings().1,
+            middle_c3: settings().c3,
+            lang: settings().lang,
+            face: settings().face,
             listen_take: false,
             t0: 0.0,
             pps: 160.0,
@@ -442,7 +493,7 @@ impl App {
             take32: Default::default(),
             rend32: Default::default(),
             drag: None,
-            status: settings().1.text().analyzing.into(),
+            status: settings().lang.text().analyzing.into(),
             shot: std::env::var("PE_SHOT").ok().map(|p| (p, 0)),
         }
     }
@@ -874,6 +925,10 @@ impl App {
         }
     }
 
+    fn save_settings(&self) {
+        save_settings(Settings { c3: self.middle_c3, lang: self.lang, face: self.face });
+    }
+
     /// the words in the chosen language
     fn t(&self) -> &'static Text {
         self.lang.text()
@@ -912,13 +967,22 @@ impl App {
             ui.separator();
             if ui.selectable_label(self.middle_c3, t.middle_c3).clicked() {
                 self.middle_c3 = !self.middle_c3;
-                save_settings(self.middle_c3, self.lang);
+                self.save_settings();
                 ui.close();
             }
             if ui.button(t.other_language).clicked() {
                 self.lang = if self.lang == Lang::Zh { Lang::En } else { Lang::Zh };
-                save_settings(self.middle_c3, self.lang);
+                self.save_settings();
                 ui.close();
+            }
+            ui.separator();
+            for (face, name) in [(Face::Sans, t.font_sans), (Face::Rounded, t.font_rounded)] {
+                if ui.selectable_label(self.face == face, name).clicked() {
+                    self.face = face;
+                    install_fonts(ui.ctx(), face);
+                    self.save_settings();
+                    ui.close();
+                }
             }
         });
         let r = resp.rect;
@@ -1799,6 +1863,17 @@ mod tests {
             assert!(h.query_by_label(h.state().t().tools[0]).is_some(), "the toolbar in the other language");
             let saved: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(dir.join("settings.json")).unwrap()).unwrap();
             assert_eq!(saved["lang"], h.state().lang.code());
+            // the rounded typeface from the same menu: kept, and every word on the screen drawn with it (a glyph it
+            // lacks would fail the frame)
+            h.event(egui::Event::PointerButton { pos: c, button: egui::PointerButton::Secondary, pressed: true, modifiers: Modifiers::NONE });
+            h.step();
+            h.event(egui::Event::PointerButton { pos: c, button: egui::PointerButton::Secondary, pressed: false, modifiers: Modifiers::NONE });
+            h.run_steps(3);
+            h.get_by_label(h.state().t().font_rounded).click();
+            h.run_steps(5);
+            assert_eq!(h.state().face, Face::Rounded);
+            let saved: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(dir.join("settings.json")).unwrap()).unwrap();
+            assert_eq!(saved["font"], "rounded");
             h.key_press(Key::Num1);
             h.step();
         }

@@ -91,7 +91,7 @@ impl Output for HostOutput {
         *self.inner.shared.cue.lock().unwrap() = Some(Arc::new(kotone::tone(midi, self.inner.rate())));
     }
     fn describe(&self) -> String {
-        kotone::settings().1.text().daw.into()
+        kotone::settings().lang.text().daw.into()
     }
 }
 
@@ -137,6 +137,8 @@ impl Editor {
 impl egui_baseview::App for Editor {
     fn build(&mut self, ctx: egui::Context, _frame: &mut egui_baseview::Frame) -> Result<(), baseview::HandlerError> {
         log("editor built");
+        // the typeface before anything is drawn (the strip shows words before an editor exists)
+        kotone::install_fonts(&ctx, kotone::settings().face);
         self.ctx = Some(ctx);
         Ok(())
     }
@@ -219,7 +221,7 @@ impl egui_baseview::App for Editor {
         // the words: the editor's language (its settings, else the system's; read again now and then, so a change made
         // in the standalone window comes over)
         if self.frames % 60 == 1 {
-            self.lang = kotone::settings().1;
+            self.lang = kotone::settings().lang;
         }
         let t = self.lang.text();
         egui::Panel::top("capture").exact_size(34.0).show(ui, |ui| {
@@ -373,7 +375,7 @@ unsafe extern "C" fn set_parent(p: *const clap_plugin, window: *const clap_windo
     // (zoomed by the host's scale from the start, the system's scale taken as 1: corrected on the first frame if not)
     let settings = egui_baseview::EguiWindowSettings::new().with_title("Kotone").with_size(PhysicalSize::new(pw, ph)).with_resizable(true).with_parent(&parent).with_zoom_factor(g.scale() as f32);
     let host = baseview::host::Host::new().with_main_thread(Caller(inner.host));
-    let editor = Editor { frames: 0, lang: kotone::settings().1, inner, app: None, gen: u64::MAX, ctx: None, scale: g.scale.clone(), pending: g.pending.clone() };
+    let editor = Editor { frames: 0, lang: kotone::settings().lang, inner, app: None, gen: u64::MAX, ctx: None, scale: g.scale.clone(), pending: g.pending.clone() };
     let r = egui_baseview::EguiWindow::create_with_host(settings, editor, Some(host));
     log(&format!("set_parent {raw:?} size {pw}x{ph} scale {}: {:?}", g.scale(), r.as_ref().map(|w| w.size())));
     match r {

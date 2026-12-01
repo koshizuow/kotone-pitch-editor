@@ -60,6 +60,9 @@ pub struct Text {
     pub middle_c3: &'static str,
     /// the menu's row that switches to the other language (written in that language)
     pub other_language: &'static str,
+    /// the typefaces' names (the menu)
+    pub font_sans: &'static str,
+    pub font_rounded: &'static str,
     pub play_tip: &'static str,
     pub original: &'static str,
     pub edited: &'static str,
@@ -116,6 +119,8 @@ pub static ZH: Text = Text {
     zoom_all: "縮放到全部",
     middle_c3: "中央 C 標成 C3",
     other_language: "English",
+    font_sans: "字體：思源黑體",
+    font_rounded: "字體：粉圓",
     play_tip: "播放／停止（空白鍵）",
     original: "原音",
     edited: "修正後",
@@ -171,6 +176,8 @@ pub static EN: Text = Text {
     zoom_all: "Zoom to All",
     middle_c3: "Middle C as C3",
     other_language: "中文",
+    font_sans: "Font: Source Han Sans",
+    font_rounded: "Font: jf open huninn",
     play_tip: "Play / Stop (Space)",
     original: "Original",
     edited: "Edited",
