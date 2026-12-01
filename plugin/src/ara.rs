@@ -623,7 +623,7 @@ fn published() -> Option<&'static Published> {
         .get_or_init(|| {
             let built = FactoryBuilder::new("kotone.pitch-editor.ara", "kotone.pitch-editor.archive")
                 // (ARA wants a web page; the real one is decided at release)
-                .display("Kotone", "Kotone", "https://kotone.invalid", env!("CARGO_PKG_VERSION"))
+                .display("Kotone", "Kotone", "https://github.com/koshizuow/kotone-pitch-editor", env!("CARGO_PKG_VERSION"))
                 .generations(ApiGeneration::V2Final, ApiGeneration::V23Final)
                 .document_controller(|| {
                     let shared = Arc::new(Mutex::new(DocShared::default()));
