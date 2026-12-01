@@ -60,7 +60,7 @@ impl Output for HostOutput {
         *self.inner.shared.cue.lock().unwrap() = Some(Arc::new(pitch_editor::tone(midi, self.inner.rate())));
     }
     fn describe(&self) -> String {
-        "宿主（播放鍵用宿主的）".into()
+        "DAW（用 DAW 的播放鍵）".into()
     }
 }
 
@@ -116,11 +116,11 @@ impl egui_baseview::App for Editor {
                     self.inner.capture_from_editor(!armed);
                 }
                 let note = if armed {
-                    "在宿主按播放，唱過要修的段落；結束後再按一次「擷取」"
+                    "在 DAW 播放要修的段落，播完再按一次「擷取」"
                 } else if self.app.is_none() {
-                    "還沒有擷取：按「擷取」，再在宿主播放這一軌"
+                    "還沒有擷取：按「擷取」，再在 DAW 播放這一軌"
                 } else {
-                    "編輯後在宿主播放就是修正後的聲音"
+                    "修改後在 DAW 播放，聽到的就是修正後的聲音"
                 };
                 ui.label(egui::RichText::new(note).weak());
             });
