@@ -217,20 +217,21 @@ impl Inner {
     }
 
     /// the saved project rendered on its own thread (no window needed), then played
-    fn render_saved(self: &Arc<Self>) {
-        let me = self.clone();
-        std::thread::spawn(move || {
-            let (take, rate, f0, project, at) = {
-                let d = me.doc.lock().unwrap();
-                (d.take.clone(), d.rate, d.f0.clone(), d.project.clone(), d.at as usize)
-            };
-            if project.is_empty() || f0.is_empty() {
-                return;
-            }
-            if let Some(out) = pitch_editor::render_project(&take, rate, &f0, &project) {
-                me.play(at, Arc::new(out));
-            }
-        });
+    /// the saved project rendered and played, before the load returns: a host may render offline right after
+    /// loading (SoundCraft makes a new instance from the state for each bounce): rendered on another thread, the
+    /// first bounce played the take unedited (found 2026-12-01). The editor renders only what changed later on; here
+    /// it is the whole take once (milliseconds for a phrase, a second or two for a whole song edited throughout).
+    fn render_saved(&self) {
+        let (take, rate, f0, project, at) = {
+            let d = self.doc.lock().unwrap();
+            (d.take.clone(), d.rate, d.f0.clone(), d.project.clone(), d.at as usize)
+        };
+        if project.is_empty() || f0.is_empty() {
+            return;
+        }
+        if let Some(out) = pitch_editor::render_project(&take, rate, &f0, &project) {
+            self.play(at, Arc::new(out));
+        }
     }
 }
 

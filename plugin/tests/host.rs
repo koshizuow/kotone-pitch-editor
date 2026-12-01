@@ -240,20 +240,17 @@ fn a_saved_project_plays_rendered() {
         let mut inp = In(saved.to_bytes(), 0);
         let is = clap_istream { ctx: &mut inp as *mut _ as *mut c_void, read: Some(i_read) };
         assert!((st.load.unwrap())(p, &is));
-        // played from 1.5 s on the song: the take at once, the render once the thread is done (within 5 s)
+        // played from 1.5 s on the song: the render from the first block (made before the load returned)
         let from = at + rate as usize / 2;
         let t0 = std::time::Instant::now();
         let mut got = Vec::new();
-        while t0.elapsed().as_secs() < 5 {
+        while got.is_empty() && t0.elapsed().as_secs() < 5 {
             let (mut l, mut r) = (vec![0.0; N], vec![0.0; N]);
             block(p, &mut l, &mut r, Some(from as f64 / RATE), None);
-            if (0..N).all(|j| (l[j] - want[from - at + j]).abs() < 1e-6) {
-                got = l;
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(20));
+            assert!((0..N).all(|j| (l[j] - want[from - at + j]).abs() < 1e-6), "the first block after loading is not the render");
+            got = l;
         }
-        assert!(!got.is_empty(), "the render never came");
+        assert!(!got.is_empty());
         ((*p).deactivate.unwrap())(p);
         ((*p).destroy.unwrap())(p);
     }
