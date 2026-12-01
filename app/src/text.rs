@@ -106,7 +106,7 @@ pub struct Text {
 pub static ZH: Text = Text {
     tools: ["1 音高", "2 顫音", "3 漂移", "4 音量", "5 分割", "6 推拉"],
     tool_tips: [
-        "上下拖曳音符（Alt：不貼齊）",
+        "上下拖曳音符（Alt：不貼齊）；點住時會聽到這個音。音符上的小點：上排開頭、微調、結尾，下排音量、顫音、漂移",
         "上下拖曳調整顫音；雙擊壓平",
         "上下拖曳調整漂移；雙擊拉平",
         "上下拖曳調整音量；雙擊歸零",
@@ -169,7 +169,7 @@ pub static ZH: Text = Text {
 pub static EN: Text = Text {
     tools: ["1 Pitch", "2 Vibrato", "3 Drift", "4 Volume", "5 Split", "6 Bend"],
     tool_tips: [
-        "Drag a note up or down (Alt: no snap)",
+        "Drag a note up or down (Alt: no snap); it sounds while held. The dots on a note: start, fine pitch, end above; volume, vibrato, drift below",
         "Drag to change the vibrato; double-click flattens it",
         "Drag to change the drift; double-click flattens it",
         "Drag to change the volume; double-click resets it",

@@ -101,6 +101,47 @@ const SEL: Color32 = Color32::from_rgb(0xff, 0xf2, 0x75);
 const RULER: f32 = 22.0;
 const KEYS: f32 = 46.0;
 
+/// a tool's icon in `r`: pitch, a note with an arrow up and down; vibrato, a quick wave; drift, a slow one over a
+/// straight line; volume, a widening wedge; split, scissors; bend, a bump on a line with its handle
+fn tool_icon(p: &egui::Painter, r: Rect, tool: Tool, col: Color32) {
+    let (c, s) = (r.center(), r.width().min(r.height()) / 2.0);
+    let at = |x: f32, y: f32| Pos2::new(c.x + x * s, c.y + y * s);
+    let st = Stroke::new(1.6, col);
+    let curve = |f: &dyn Fn(f32) -> f32| -> Vec<Pos2> { (0..=24).map(|i| { let x = -1.0 + i as f32 / 12.0; at(x, f(x)) }).collect() };
+    match tool {
+        Tool::Pitch => {
+            p.rect_filled(Rect::from_min_max(at(-1.0, -0.2), at(0.25, 0.2)), 2.0, col);
+            p.line_segment([at(0.7, -0.95), at(0.7, 0.95)], st);
+            for d in [-1.0f32, 1.0] {
+                p.line_segment([at(0.7, 0.95 * d), at(0.4, 0.6 * d)], st);
+                p.line_segment([at(0.7, 0.95 * d), at(1.0, 0.6 * d)], st);
+            }
+        }
+        Tool::Vibrato => {
+            p.add(egui::Shape::line(curve(&|x| 0.6 * (x * 2.5 * std::f32::consts::PI).sin()), st));
+        }
+        Tool::Drift => {
+            p.line_segment([at(-1.0, 0.55), at(1.0, 0.55)], Stroke::new(1.0, col.gamma_multiply(0.5)));
+            p.add(egui::Shape::line(curve(&|x| 0.3 - 0.75 * (std::f32::consts::FRAC_PI_2 * (x + 1.0)).sin()), st));
+        }
+        Tool::Gain => {
+            p.add(egui::Shape::closed_line(vec![at(-1.0, 0.0), at(1.0, -0.7), at(1.0, 0.7)], st));
+        }
+        Tool::Scissors => {
+            // scissors: two rings, two blades crossing
+            for d in [-1.0f32, 1.0] {
+                p.circle_stroke(at(-0.68, 0.5 * d), 0.3 * s, st);
+                p.line_segment([at(-0.45, 0.32 * d), at(1.0, -0.42 * d)], st);
+            }
+        }
+        Tool::Push => {
+            p.add(egui::Shape::line(curve(&|x| 0.55 - 1.2 * (-x * x / 0.12).exp()), st));
+            let h = at(0.0, -0.65);
+            p.add(egui::Shape::convex_polygon(vec![h + Vec2::new(0.0, -3.5), h + Vec2::new(3.5, 0.0), h + Vec2::new(0.0, 3.5), h + Vec2::new(-3.5, 0.0)], col, Stroke::NONE));
+        }
+    }
+}
+
 /// the tools in their keys' order (their names in text.rs)
 const TOOLS: [Tool; 6] = [Tool::Pitch, Tool::Vibrato, Tool::Drift, Tool::Gain, Tool::Scissors, Tool::Push];
 
@@ -1662,8 +1703,19 @@ impl App {
                 }).color(MUTED).monospace());
                 ui.add_space(16.0);
                 let t = self.t();
+                // the tools as icons; the name, the key and what it does on hovering
                 for (k, tool) in TOOLS.into_iter().enumerate() {
-                    ui.selectable_value(&mut self.tool, tool, t.tools[k]).on_hover_text(t.tool_tips[k]);
+                    let on = self.tool == tool;
+                    let (rect, resp) = ui.allocate_exact_size(Vec2::new(32.0, 28.0), Sense::click());
+                    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, on, t.tools[k]));
+                    let name = t.tools[k].split_once(' ').map_or(t.tools[k], |x| x.1);
+                    let resp = resp.on_hover_text(format!("{name} ({})\n{}", k + 1, t.tool_tips[k]));
+                    let fill = if on { ACCENT.gamma_multiply(0.28) } else if resp.hovered() { GRID } else { Color32::TRANSPARENT };
+                    ui.painter().rect_filled(rect, 5.0, fill);
+                    tool_icon(ui.painter(), rect.shrink2(Vec2::new(6.0, 5.0)), tool, if on { ACCENT } else if resp.hovered() { TEXT } else { MUTED });
+                    if resp.clicked() {
+                        self.tool = tool;
+                    }
                 }
                 ui.add_space(16.0);
                 if ui.add_enabled(!self.undo.is_empty(), egui::Button::new(t.undo)).on_hover_text(t.undo_tip).clicked() {
