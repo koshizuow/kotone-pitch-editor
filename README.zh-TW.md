@@ -11,7 +11,10 @@
 ## 功能
 
 - **以音符為單位編輯。** 錄音會切成一個個音符排在鋼琴捲簾上，每個音的音高、顫音、漂移和音量都能單獨調整，
-  也可以分割、合併，或在音高曲線上局部推拉。
+  音頭和音尾的音高變化（滑進來、掉下去）也能分開調；音符可以分割、合併，或在音高曲線上局部推拉。
+- **邊拖邊聽。** 用音高工具點住音符，會聽到它現在的聲音；拖到每個新的半音時，會聽到移過去之後的聲音。
+- **音符上的控制點。** 用音高工具時，滑鼠指到的音符上會出現小點：上排調開頭、微調音高、結尾，下排調音量、
+  顫音、漂移，不用換工具。
 - **只靠手動。** 不會幫你自動修正。拖曳時會貼齊半音，或貼齊你自己選的調（程式不會猜調）；按住 Alt 可以不貼齊，
   也能用鍵盤一次移 5 cent 或 1 cent。
 - **沒改的地方完全不動。** 只有你改過的音會經過移調處理（自己寫的 TD-PSOLA），其他部分和原始錄音逐個取樣點相同。
@@ -29,8 +32,7 @@
 
 ## 系統需求
 
-- **Windows** 10 或 11（x64），需要微軟的
-  [Visual C++ 可轉散發套件 2015–2022（x64）](https://aka.ms/vs/17/release/vc_redist.x64.exe)（有裝過音樂軟體的電腦大多已經有了）。
+- **Windows** 10 或 11（x64）。
 - **Linux** x86_64，glibc 2.39 以上（Ubuntu 24.04、Debian 13、Fedora 40 或更新的版本），X11 或 XWayland。
 - 要用 ARA 的話：DAW 要支援 VST3 的 ARA 2。Linux 版 REAPER 只有 VST3 能用 ARA。
 
@@ -41,10 +43,11 @@
 
 1. **音高模型。** 把 `kotone-models/` 裡面的檔案複製到 `%LOCALAPPDATA%\kotone\models`（Windows）或
    `~/.local/share/kotone/models`（Linux），讓 `rmvpe.ncnn.param` 直接放在這個資料夾裡。
-2. **外掛。** 把 `Kotone.vst3` 複製到 `C:\Program Files\Common Files\VST3`（Windows）或 `~/.vst3`（Linux）；
-   DAW 用 CLAP 的話，再把 `kotone.clap` 複製到 `C:\Program Files\Common Files\CLAP` 或 `~/.clap`。然後讓 DAW
-   重新掃描外掛。
-3. **獨立視窗。** 在終端機執行 `kotone 錄音.wav`；Windows 也可以把 WAV 檔拖到 `kotone.exe` 上。
+2. **外掛。** 把 `Kotone.vst3` 複製到 `C:\Program Files\Common Files\VST3`（Windows）或 `~/.vst3`（Linux）。
+   DAW 用 CLAP 的話：Windows 把 `CLAP\Kotone` 整個資料夾複製到 `C:\Program Files\Common Files\CLAP`，Linux 把
+   `kotone.clap` 複製到 `~/.clap`。然後讓 DAW 重新掃描外掛。
+3. **獨立視窗。** 在終端機執行 `kotone 錄音.wav`；Windows 也可以把 WAV 檔拖到 `kotone.exe` 上（`vcomp140.dll`
+   要留在它旁邊）。
 
 使用方式請看[使用說明](docs/guide.zh-TW.md)。
 

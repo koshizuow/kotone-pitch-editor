@@ -717,7 +717,28 @@ unsafe extern "C" fn entry_init(path: *const c_char) -> bool {
     if !path.is_null() {
         *PLUGIN_PATH.lock().unwrap() = CStr::from_ptr(path).to_string_lossy().into_owned();
     }
+    #[cfg(windows)]
+    preload_openmp();
     true
+}
+
+/// Windows: the OpenMP runtime the pitch model runs on (vcomp140.dll, delay-loaded: the release build links with
+/// /DELAYLOAD:VCOMP140.DLL) loaded from beside the plug-in file, where the package puts it, so that no Visual C++
+/// Redistributable is needed. A DAW loads a plug-in's own imports from its own folders, not the plug-in's; loaded
+/// here by its full path, the delay-load finds it by name. Without the file there the system's copy is used.
+#[cfg(windows)]
+fn preload_openmp() {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LoadLibraryW(name: *const u16) -> *mut std::ffi::c_void;
+    }
+    let file = std::path::PathBuf::from(PLUGIN_PATH.lock().unwrap().clone());
+    let Some(dll) = file.parent().map(|d| d.join("vcomp140.dll")).filter(|d| d.exists()) else { return };
+    use std::os::windows::ffi::OsStrExt;
+    let wide: Vec<u16> = dll.as_os_str().encode_wide().chain([0]).collect();
+    // Safety: a NUL-terminated wide path; the module stays loaded for the process
+    let h = unsafe { LoadLibraryW(wide.as_ptr()) };
+    crate::gui::log(&format!("openmp: {} {}", dll.display(), if h.is_null() { "not loaded" } else { "loaded" }));
 }
 
 unsafe extern "C" fn entry_deinit() {}

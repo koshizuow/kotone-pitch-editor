@@ -12,7 +12,12 @@ automatically.
 ## Features
 
 - **Notes you can move.** The take is cut into notes on a piano roll. Each note's pitch, vibrato, drift and
-  volume can be changed on its own; notes can be split, joined, and bent with a soft push on the pitch curve.
+  volume can be changed on its own, and the movement at its start and end (a scoop into it, a fall out of it);
+  notes can be split, joined, and bent with a soft push on the pitch curve.
+- **Heard as you move them.** A note pressed with the pitch tool sounds as it is, and again at each semitone it is
+  dragged to, as it will sound there.
+- **Handles on the note.** With the pitch tool, small dots on the note under the mouse change its start, fine pitch
+  and end (above) and its volume, vibrato and drift (below) without changing tools.
 - **Only by hand.** Nothing is corrected for you. Dragging snaps to semitones, or to a key you choose (never
   guessed); hold Alt for no snap, or move by 5 cents or 1 cent from the keyboard.
 - **The rest of the take is left alone.** Only the notes you change go through the pitch shifter (our own
@@ -32,9 +37,7 @@ automatically.
 
 ## Requirements
 
-- **Windows** 10 or 11, x64, with Microsoft's
-  [Visual C++ Redistributable 2015–2022 (x64)](https://aka.ms/vs/17/release/vc_redist.x64.exe) (most machines with
-  audio software have it already).
+- **Windows** 10 or 11, x64.
 - **Linux** x86_64 with glibc 2.39 or newer (Ubuntu 24.04, Debian 13, Fedora 40 or newer), X11 or XWayland.
 - For ARA: a DAW with ARA 2 support for VST3. REAPER on Linux supports ARA for VST3 only.
 
@@ -45,11 +48,11 @@ Download `kotone-VERSION-windows-x64.zip` or `kotone-VERSION-linux-x86_64.tar.gz
 
 1. **The pitch model.** Copy the contents of `kotone-models/` to `%LOCALAPPDATA%\kotone\models` (Windows) or
    `~/.local/share/kotone/models` (Linux), so that `rmvpe.ncnn.param` is directly in that folder.
-2. **The plug-ins.** Copy `Kotone.vst3` to `C:\Program Files\Common Files\VST3` (Windows) or `~/.vst3` (Linux), and
-   `kotone.clap` to `C:\Program Files\Common Files\CLAP` or `~/.clap` if your DAW uses CLAP. Then let the DAW scan
-   for new plug-ins.
+2. **The plug-ins.** Copy `Kotone.vst3` to `C:\Program Files\Common Files\VST3` (Windows) or `~/.vst3` (Linux). If
+   your DAW uses CLAP: on Windows the folder `CLAP\Kotone` into `C:\Program Files\Common Files\CLAP`, on Linux
+   `kotone.clap` into `~/.clap`. Then let the DAW scan for new plug-ins.
 3. **The standalone window.** `kotone TAKE.wav` from a terminal; on Windows a WAV file can also be dropped on
-   `kotone.exe`.
+   `kotone.exe` (keep `vcomp140.dll` beside it).
 
 How to use it: the [guide](docs/guide.md).
 

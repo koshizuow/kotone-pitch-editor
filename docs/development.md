@@ -29,7 +29,10 @@ Needs Rust (stable), a C++ compiler, and ncnn: `NCNN_DIR` names an ncnn install 
 - Release: `tools/build_ncnn_static.sh NCNN_SOURCE PREFIX` makes a static, CPU-only ncnn;
   `NCNN_DIR=PREFIX cargo build --release -p kotone -p kotone-plugin` puts it into the programs.
 - Windows (MSVC): `tools\build_windows.cmd NCNN_SOURCE NCNN_PREFIX` builds the static ncnn with Visual Studio 2022
-  Build Tools, then the programs, then runs the tests.
+  Build Tools, then the programs, then runs the tests. Everything is linked with the static C and C++ runtime (no
+  Visual C++ Redistributable needed) except MSVC's OpenMP, `vcomp140.dll`, which has no static form: the programs
+  delay-load it, the package ships it beside each program file, and the plug-in loads it from beside itself at start
+  (a DAW looks for a plug-in's DLLs in its own folders, not the plug-in's).
 
 Machine-specific values go in `local.env`, which is not in the repository: `set -a; . ./local.env; set +a`.
 

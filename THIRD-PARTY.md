@@ -12,6 +12,8 @@ packages carry each licence text in `licenses/` (`rust-crates.txt`: every crate'
   clap-wrapper MIT; VST3 SDK 3.8 MIT (Steinberg Media Technologies GmbH). VST is a registered trademark of Steinberg
   Media Technologies GmbH.
 - **ncnn** (Tencent), built into the programs, CPU only: BSD-3-Clause. https://github.com/Tencent/ncnn
+- **vcomp140.dll** (Windows packages only): Microsoft's OpenMP runtime, from the Visual C++ Redistributable files that
+  Visual Studio allows to be shipped with a program; the rest of the C and C++ runtime is linked in.
 - **Typefaces** (`app/fonts/`): Source Han Sans TW (Adobe) and jf open huninn 2.1 (justfont), SIL Open Font License
   1.1; egui's built-in fonts (Ubuntu Font Licence 1.0, OFL 1.1, MIT).
 - **Rust crates** (`Cargo.lock`): egui / eframe, cpal, hound and the rest, all under permissive licences
