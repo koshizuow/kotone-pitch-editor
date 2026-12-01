@@ -22,7 +22,7 @@ use ara2_bridge_plugin::{
 use ara2_bridge_sys::*;
 use std::collections::HashMap;
 use std::ffi::{c_char, c_void};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock, Weak};
 
 /// the CLAP plug-in's id; the ARA factory is published for it
@@ -51,6 +51,8 @@ struct Modification {
     render: Option<Arc<Vec<f32>>>,
     /// bumped when the edits come from elsewhere than the editor (an archive restored): an open editor reloads
     gen: u64,
+    /// the document it belongs to (several projects can be open in one DAW)
+    doc: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -143,6 +145,11 @@ pub struct Doc {
 }
 
 impl Doc {
+    /// this document's identity (its shared state's address, alive as long as the document)
+    fn id(&self) -> usize {
+        Arc::as_ptr(&self.shared) as usize
+    }
+
     fn keep(&self, k: u64) {
         self.shared.lock().unwrap().mine.push(k);
     }
@@ -252,8 +259,8 @@ impl AudioModifications for Doc {
         let persistent = p.persistent_id().to_string();
         // edits read from an archive before this modification existed
         let (project, f0) = take_pending(&mut self.shared.lock().unwrap().pending, &persistent).unwrap_or_default();
-        crate::gui::log(&format!("ara: modification {k:#x} {persistent:?} of {source:#x}, edits from an archive: {}", !project.is_empty()));
-        model().mods.insert(k, Modification { source, persistent, project, f0, render: None, gen: 0 });
+        crate::gui::log(&format!("ara: modification {k:#x} {persistent:?} of {source:#x} in document {:x}, edits from an archive: {}", self.id(), !project.is_empty()));
+        model().mods.insert(k, Modification { source, persistent, project, f0, render: None, gen: 0, doc: self.id() });
         self.keep(k);
         render_pending();
         Ok(k)
@@ -489,12 +496,13 @@ fn render_pending() {
 
 // ---- what the editor uses
 
-/// The modifications the editor can open: (key, a name for the menu)
-pub fn editable() -> Vec<(u64, String)> {
+/// The modifications the editor can open: (key, a name for the menu); those of one document, or all
+pub fn editable(doc: Option<usize>) -> Vec<(u64, String)> {
     let m = model();
     let mut v: Vec<(u64, String)> = m
         .mods
         .iter()
+        .filter(|(_, md)| doc.is_none_or(|d| md.doc == d))
         .map(|(k, md)| {
             let n = m.sources.get(&md.source).map(|s| s.name.clone()).filter(|n| !n.is_empty()).unwrap_or_else(|| format!("{k:x}"));
             (*k, n)
@@ -670,6 +678,8 @@ pub struct Renderer {
     kept: Mutex<Vec<Arc<Plan>>>,
     /// the interfaces handed to the DAW (their refs point at this renderer)
     instance: Mutex<Option<Box<ARAPlugInExtensionInstance>>>,
+    /// the document its regions belong to, once it was given any (0: none yet)
+    doc: AtomicUsize,
 }
 
 // SAFETY: the raw instance is only pointers to static interfaces and to this renderer
@@ -688,6 +698,7 @@ impl Renderer {
             slot: Mutex::new(None),
             kept: Mutex::new(Vec::new()),
             instance: Mutex::new(None),
+            doc: AtomicUsize::new(0),
         });
         RENDERERS.lock().unwrap().push(Arc::downgrade(&r));
         r
@@ -766,7 +777,20 @@ impl Renderer {
     /// regions this instance renders, else the first there is
     pub fn suggested(&self) -> Option<u64> {
         let from = |v: &Mutex<Vec<u64>>| v.lock().unwrap().iter().find_map(|r| modification_of(*r));
-        from(&self.selected).or_else(|| from(&self.editor_regions)).or_else(|| from(&self.assigned)).or_else(|| editable().first().map(|e| e.0))
+        from(&self.selected).or_else(|| from(&self.editor_regions)).or_else(|| from(&self.assigned)).or_else(|| editable(self.document()).first().map(|e| e.0))
+    }
+
+    /// the document this instance works in, known from any region the DAW gave it (None: none given yet)
+    pub fn document(&self) -> Option<usize> {
+        let regions: Vec<u64> = [&self.selected, &self.editor_regions, &self.assigned].iter().flat_map(|v| v.lock().unwrap().clone()).collect();
+        let found = {
+            let m = model();
+            regions.iter().find_map(|r| m.regions.get(r).and_then(|r| m.mods.get(&r.modification)).map(|md| md.doc))
+        };
+        if let Some(d) = found {
+            self.doc.store(d, Ordering::Relaxed);
+        }
+        Some(self.doc.load(Ordering::Relaxed)).filter(|d| *d != 0)
     }
 }
 
@@ -776,10 +800,11 @@ pub unsafe fn attach(p: *const clap_sys::plugin::clap_plugin, renderer: &Arc<Ren
     let assoc = CompanionFactory::from_raw(PLUGIN_ID, &*pubd.factory.as_raw()).ok()?;
     let processor = CompanionProcessorBinding::new([assoc], CompanionRoles::all()).ok()?;
     let r = renderer.clone();
-    let adapter = ClapAraPluginAdapter::attach(p.cast::<ClapPlugin>(), processor, PLUGIN_ID, move |_controller, known, assigned| {
+    crate::gui::log(&format!("ara: plug-in {p:p} is instance {:p}", Arc::as_ptr(&r)));
+    let adapter = ClapAraPluginAdapter::attach(p.cast::<ClapPlugin>(), processor, PLUGIN_ID, move |controller, known, assigned| {
         // a DAW that knows no roles (ARA 1 style) gets everything
         let roles = if known.is_empty() { CompanionRoles::all() } else { assigned };
-        crate::gui::log(&format!("ara: bound, roles {roles:?}"));
+        crate::gui::log(&format!("ara: instance {:p} bound to {controller:p}, roles {roles:?}", Arc::as_ptr(&r)));
         Ok(r.bind(roles))
     });
     match adapter {
@@ -882,6 +907,36 @@ mod tests {
         p.insert("/old/place/take.wav".into(), ("{}".into(), vec![1.0]));
         assert_eq!(take_pending(&mut p, "take.wav").map(|e| e.1), Some(vec![1.0]));
         assert!(p.is_empty());
+    }
+
+    #[test]
+    fn the_menu_lists_only_the_document_of_the_instance() {
+        // keys far from real heap addresses; two documents, each with its own source and modification
+        let (doc_a, doc_b) = (0xd0c_a, 0xd0c_b);
+        {
+            let mut m = model();
+            for (s, md, doc, name) in [(0xa1, 0xa2, doc_a, "a.wav"), (0xb1, 0xb2, doc_b, "b.wav")] {
+                m.sources.insert(s, Source { name: name.into(), rate: 48000.0, channels: 1, len: 0, samples: None });
+                m.mods.insert(md, Modification { source: s, persistent: name.into(), project: String::new(), f0: vec![], render: None, gen: 0, doc });
+            }
+            m.regions.insert(0xa3, Region { modification: 0xa2, start_mod: 0.0, dur_mod: 1.0, start_play: 0.0, dur_play: 1.0 });
+        }
+        let r = Renderer::new();
+        assert_eq!(r.document(), None, "no region yet");
+        r.editor_regions.lock().unwrap().push(0xa3);
+        assert_eq!(r.document(), Some(doc_a));
+        let names = |l: Vec<(u64, String)>| l.into_iter().filter(|e| [0xa2, 0xb2].contains(&e.0)).map(|e| e.1).collect::<Vec<_>>();
+        assert_eq!(names(editable(r.document())), ["a.wav"]);
+        assert_eq!(names(editable(None)), ["a.wav", "b.wav"]);
+        // the region gone (the DAW took it back): still that document
+        r.editor_regions.lock().unwrap().clear();
+        assert_eq!(r.document(), Some(doc_a));
+        let mut m = model();
+        for k in [0xa1, 0xa2, 0xa3, 0xb1, 0xb2] {
+            m.sources.remove(&k);
+            m.mods.remove(&k);
+            m.regions.remove(&k);
+        }
     }
 
     #[test]

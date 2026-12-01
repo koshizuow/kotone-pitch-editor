@@ -148,6 +148,8 @@ struct Editor {
     /// ARA: the modification open (and its edits' generation then), and the one the user chose in the strip
     ara_open: Option<(u64, u64)>,
     ara_chosen: Option<u64>,
+    /// what the clip menu listed last (logged when it changes)
+    ara_menu: String,
 }
 
 impl Editor {
@@ -301,8 +303,13 @@ impl egui_baseview::App for Editor {
             ui.horizontal_centered(|ui| {
                 if ara {
                     // the audio to edit, when there is more than one (the editor follows the DAW's selection otherwise)
-                    let list = crate::ara::editable();
+                    let list = crate::ara::editable(self.inner.renderer.document());
                     let open = self.ara_open.map(|o| o.0);
+                    let names = list.iter().map(|e| e.1.as_str()).collect::<Vec<_>>().join(", ");
+                    if names != self.ara_menu {
+                        log(&format!("ara: menu [{names}] of instance {:p} in document {:x?}", Arc::as_ptr(&self.inner.renderer), self.inner.renderer.document()));
+                        self.ara_menu = names;
+                    }
                     if list.len() > 1 {
                         let current = list.iter().find(|e| Some(e.0) == open).map(|e| e.1.clone()).unwrap_or_default();
                         egui::ComboBox::from_id_salt("clip").selected_text(current).show_ui(ui, |ui| {
@@ -396,12 +403,12 @@ unsafe extern "C" fn create(p: *const clap_plugin, api: *const c_char, floating:
     }
     let (gui, _) = gui_of(p);
     *gui = Some(Gui { window: None, logical: (DEFAULT.0 as f64, DEFAULT.1 as f64), scale: Arc::new(AtomicU64::new(0)), pending: Arc::new(AtomicBool::new(false)) });
-    log(&format!("create {:?} floating {floating}", CStr::from_ptr(api)));
+    log(&format!("create {:?} floating {floating} for {p:p}", CStr::from_ptr(api)));
     true
 }
 
 unsafe extern "C" fn destroy(p: *const clap_plugin) {
-    log("destroy");
+    log(&format!("destroy {p:p}"));
     let (gui, _) = gui_of(p);
     if let Some(w) = gui.take().and_then(|g| g.window) {
         w.close();
@@ -470,7 +477,7 @@ unsafe extern "C" fn set_parent(p: *const clap_plugin, window: *const clap_windo
     // (zoomed by the host's scale from the start, the system's scale taken as 1: corrected on the first frame if not)
     let settings = egui_baseview::EguiWindowSettings::new().with_title("Kotone").with_size(PhysicalSize::new(pw, ph)).with_resizable(true).with_parent(&parent).with_zoom_factor(g.scale() as f32);
     let host = baseview::host::Host::new().with_main_thread(Caller(inner.host));
-    let editor = Editor { frames: 0, lang: kotone::settings().lang, inner, app: None, gen: u64::MAX, ctx: None, scale: g.scale.clone(), pending: g.pending.clone(), ara_open: None, ara_chosen: None };
+    let editor = Editor { frames: 0, lang: kotone::settings().lang, inner, app: None, gen: u64::MAX, ctx: None, scale: g.scale.clone(), pending: g.pending.clone(), ara_open: None, ara_chosen: None, ara_menu: String::new() };
     let r = egui_baseview::EguiWindow::create_with_host(settings, editor, Some(host));
     log(&format!("set_parent {raw:?} size {pw}x{ph} scale {}: {:?}", g.scale(), r.as_ref().map(|w| w.size())));
     match r {
