@@ -144,6 +144,19 @@ impl egui_baseview::App for Editor {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut egui_baseview::Frame) {
         let ctx = ui.ctx().clone();
         self.frames += 1;
+        // (PE_LOG: the keys and clicks the window gets, to see what a host lets through)
+        if std::env::var_os("PE_LOG").is_some() {
+            ctx.input(|i| {
+                for e in &i.events {
+                    match e {
+                        egui::Event::Key { key, pressed: true, modifiers, .. } => log(&format!("key {key:?} {modifiers:?}")),
+                        egui::Event::PointerButton { button, pressed: true, pos, .. } => log(&format!("click {button:?} at {pos:?}")),
+                        egui::Event::WindowFocused(f) => log(&format!("focused {f}")),
+                        _ => {}
+                    }
+                }
+            });
+        }
         // the host's scale: what the system's own scale (baseview's) does not already give, as egui's zoom (a zoom
         // changed here resizes the window by as much, which is what the host asked for)
         let s = f64::from_bits(self.scale.load(Ordering::Relaxed));
