@@ -114,6 +114,7 @@ impl Inner {
     /// a Capture change, from the audio thread, a flush or the editor
     pub fn set_capture(&self, on: bool) {
         let was = self.shared.armed.swap(on, Ordering::Relaxed);
+        crate::gui::log(&format!("capture {was} -> {on}"));
         if on && !was {
             self.want_buffer.store(true, Ordering::Relaxed);
             self.request_callback();
@@ -175,6 +176,7 @@ impl Inner {
         }
         if self.want_take.swap(false, Ordering::Relaxed) {
             let c = self.shared.capture.lock().unwrap().take();
+            crate::gui::log(&format!("take from capture: {:?}", c.as_ref().map(|c| (c.lo, c.hi))));
             if let Some(c) = c.filter(|c| c.hi > c.lo) {
                 let take = c.buf[c.lo..c.hi].to_vec();
                 *self.doc.lock().unwrap() = Saved { rate: self.rate() as u32, at: c.lo as u64, take: take.clone(), f0: Vec::new(), project: String::new() };
@@ -244,6 +246,7 @@ unsafe extern "C" fn destroy(p: *const clap_plugin) {
 
 unsafe extern "C" fn activate(p: *const clap_plugin, rate: f64, _min: u32, max: u32) -> bool {
     let s = this(p);
+    crate::gui::log(&format!("activate {rate} {max}"));
     s.inner.rate.store(rate.to_bits(), Ordering::Relaxed);
     s.scratch = vec![vec![0.0; max as usize]; 2];
     s.engine = Some(Engine::new(s.inner.shared.clone()));
@@ -261,6 +264,7 @@ unsafe extern "C" fn deactivate(p: *const clap_plugin) {
 }
 
 unsafe extern "C" fn start_processing(_: *const clap_plugin) -> bool {
+    crate::gui::log("start_processing");
     true
 }
 
@@ -362,6 +366,7 @@ unsafe extern "C" fn get_extension(_: *const clap_plugin, id: *const c_char) -> 
 }
 
 unsafe extern "C" fn on_main_thread(p: *const clap_plugin) {
+    crate::gui::log("on_main_thread");
     let s = this(p);
     s.inner.main_thread_work();
     if let Some(g) = &s.gui {
@@ -456,6 +461,7 @@ unsafe extern "C" fn params_from_text(_: *const clap_plugin, id: clap_id, text: 
 }
 
 unsafe extern "C" fn params_flush(p: *const clap_plugin, ins: *const clap_input_events, _out: *const clap_output_events) {
+    crate::gui::log("params flush");
     this(p).inner.events(ins);
 }
 
@@ -472,6 +478,7 @@ static PARAMS: clap_plugin_params = clap_plugin_params {
 
 unsafe extern "C" fn state_save(p: *const clap_plugin, stream: *const clap_ostream) -> bool {
     let bytes = this(p).inner.doc.lock().unwrap().to_bytes();
+    crate::gui::log(&format!("state save {} bytes", bytes.len()));
     let Some(write) = (*stream).write else { return false };
     let mut at = 0;
     while at < bytes.len() {

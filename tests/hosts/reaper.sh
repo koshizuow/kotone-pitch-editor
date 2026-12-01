@@ -1,0 +1,21 @@
+#!/bin/bash
+# The plug-in in REAPER (Linux), on a virtual screen, by renders (no audio device needed), with REAPER's own config
+# kept apart from the user's (-cfgfile).
+#   PE_TEST_DIR=DIR REAPER_DIR=…/REAPER xvfb-run -a -s "-screen 0 1600x1000x24" tests/hosts/reaper.sh capture|edited
+# capture: DIR/take.wav on two tracks, the CLAP and the VST3 on them, rendered with Capture on, then off (the take
+#   played in place: the renders equal the take), the windows opened and read back (PE_SHOT), out/test.rpp saved.
+# edited: DIR/edited.rpp (out/test.rpp with the CLAP state replaced by one from examples/make_state.rs) rendered:
+#   out/clap_edited.wav must equal make_state's expected render.
+set -e
+D=${PE_TEST_DIR:?}; RP=${REAPER_DIR:?}; here=$(dirname "$(realpath "$0")")
+mkdir -p "$D/cfg" "$D/out"; [ -f "$D/cfg/reaper.ini" ] || printf '[REAPER]\n' > "$D/cfg/reaper.ini"
+export PE_LOG="$D/out/plugin.log" PE_SHOT="$D/out/gl"
+"$RP/reaper" -cfgfile "$D/cfg/reaper.ini" -nosplash -new "$here/reaper_$1.lua" > "$D/out/reaper.stdout" 2>&1 &
+pid=$!
+for i in $(seq 1 600); do
+  [ -f "$D/out/ready" ] && [ ! -f "$D/out/shots_done" ] && touch "$D/out/shots_done"
+  kill -0 $pid 2>/dev/null || break
+  sleep 0.5
+done
+kill $pid 2>/dev/null || true
+cat "$D/out/lua.log"

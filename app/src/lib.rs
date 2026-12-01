@@ -57,7 +57,7 @@ fn parse_project(text: &str, frames: usize) -> Option<(Vec<Note>, Vec<Bump>, Opt
 }
 
 /// a project as JSON
-fn project_json(notes: &[Note], bumps: &[Bump], scale: Option<Scale>) -> String {
+pub fn project_json(notes: &[Note], bumps: &[Bump], scale: Option<Scale>) -> String {
     let notes: Vec<String> = notes.iter().map(|n| format!("{{\"a\":{},\"b\":{},\"pitch\":{},\"shift\":{},\"mod\":{},\"drift\":{},\"gain\":{}}}", n.a, n.b, n.pitch, n.shift, n.modulation, n.drift, n.gain)).collect();
     let bumps: Vec<String> = bumps.iter().map(|b| format!("{{\"at\":{},\"sigma\":{},\"cents\":{}}}", b.at, b.sigma, b.cents)).collect();
     let scale = scale.map_or("null".to_string(), |k| format!("\"{}\"", k.name()));
