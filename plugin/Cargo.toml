@@ -1,6 +1,6 @@
 [package]
 name = "kotone-plugin"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "Apache-2.0"
 description = "Kotone as a CLAP plug-in: ARA 2 where the DAW has it (the track read directly), else capture mode (the take recorded from the track as the DAW plays)"

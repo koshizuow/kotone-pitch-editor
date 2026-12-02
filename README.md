@@ -7,7 +7,7 @@ automatically.
 
 ![Kotone's piano roll: the take's pitch in red, a note moved up a semitone in blue, its vibrato halved](docs/images/editor.en.png)
 
-**Kotone is an early preview (0.1).** It works in REAPER and on its own; other DAWs have not been checked yet.
+**Kotone is an early preview (0.2).** It works in REAPER and on its own; other DAWs have not been checked yet.
 
 ## Features
 
