@@ -1,6 +1,6 @@
 [package]
 name = "pitch-core"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 license = "Apache-2.0"
 description = "The pitch editor's core: notes from a pitch track, and the edits (shift, modulation, drift, gain) as curves"

@@ -1932,7 +1932,7 @@ dependencies = [
 
 [[package]]
 name = "kotone"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "cpal",
  "eframe",
@@ -1947,7 +1947,7 @@ dependencies = [
 
 [[package]]
 name = "kotone-plugin"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "ara2-bridge-companion",
  "ara2-bridge-core",
@@ -2747,7 +2747,7 @@ checksum = "73072a9470554c8e794778acece2312661218aaabb635600957d952cf01c716e"
 
 [[package]]
 name = "pe-cli"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "hound",
  "pitch-core",
@@ -2866,14 +2866,14 @@ dependencies = [
 
 [[package]]
 name = "pitch-core"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "pitch-track"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "cc",
  "hound",
