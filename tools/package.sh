@@ -3,7 +3,8 @@
 #   tools/package.sh linux|windows VERSION BUILD_DIR MODEL_DIR OUT_DIR
 # BUILD_DIR holds kotone + libkotone_plugin.so (linux) or kotone.exe + kotone_plugin.dll + vcomp140.dll (windows: MSVC's
 # OpenMP, the one runtime not linked in; tools/build_windows.cmd copies it there), a release build;
-# MODEL_DIR holds rmvpe.ncnn.param / .bin. Writes OUT_DIR/kotone-VERSION-linux-x86_64.tar.gz or
+# MODEL_DIR holds rmvpe.ncnn.param / .bin and the model's licence, LICENSE-RVC.txt (the release rmvpe-ncnn-v1 of
+# github.com/koshizuow/models has the three). Writes OUT_DIR/kotone-VERSION-linux-x86_64.tar.gz or
 # OUT_DIR/kotone-VERSION-windows-x64.zip, with the licences and the install notes. NCNN_SOURCE: ncnn's source (its
 # licence); cargo on the PATH.
 set -e
@@ -19,6 +20,7 @@ cp "$build/$exe" "$d/"
 cp "$build/$lib" "$d/kotone.clap"
 cp "$build/$lib" "$d/Kotone.vst3/Contents/$arch/$bin"
 cp "$models/rmvpe.ncnn.param" "$models/rmvpe.ncnn.bin" "$d/kotone-models/"
+cp "$models/LICENSE-RVC.txt" "$d/licenses/rmvpe-LICENSE-RVC.txt"     # the model's weights: MIT, its notice goes with it
 if [ $os = windows ]; then
   # vcomp140.dll beside each program file: the plug-ins load it from there (plugin/src/clap.rs), the standalone finds
   # it there; the CLAP in a folder of its own with it (CLAP\Kotone, copied whole into the CLAP folder)
