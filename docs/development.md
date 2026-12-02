@@ -26,8 +26,8 @@ the [guide](guide.md).
 Needs Rust (stable), a C++ compiler, and ncnn: `NCNN_DIR` names an ncnn install prefix.
 
 - Development: a shared ncnn is linked with an rpath.
-- Release: `tools/build_ncnn_static.sh NCNN_SOURCE PREFIX` makes a static, CPU-only ncnn;
-  `NCNN_DIR=PREFIX cargo build --release -p kotone -p kotone-plugin` puts it into the programs.
+- Release: `tools/build_linux.sh NCNN_SOURCE PREFIX` makes a static, CPU-only ncnn
+  (`tools/build_ncnn_static.sh`) and builds the programs with it, the source paths remapped, then runs the tests.
 - Windows (MSVC): `tools\build_windows.cmd NCNN_SOURCE NCNN_PREFIX` builds the static ncnn with Visual Studio 2022
   Build Tools, then the programs, then runs the tests. Everything is linked with the static C and C++ runtime (no
   Visual C++ Redistributable needed) except MSVC's OpenMP, `vcomp140.dll`, which has no static form: the programs
@@ -92,6 +92,11 @@ REAPER's ID is the file as the project refers to it, so a moved project is match
 model is ara2-bridge's; the VST3 gets ARA through clap-wrapper. REAPER on Linux uses ARA for VST3 only.
 
 ## Release packages
+
+The release workflow (`.github/workflows/release.yml`) builds them: Linux in Ubuntu 24.04 with `tools/build_linux.sh`,
+Windows with MSVC with `tools/build_windows.cmd`, then packs both with `tools/package.sh` and checks them (no build
+paths in the programs, no Visual C++ runtime needed, every Linux library found). A pushed version tag makes a draft
+release, downloaded, tried and published by hand; run by hand it keeps the packages as the run's artifacts. By hand:
 
     NCNN_SOURCE=… tools/package.sh linux|windows VERSION BUILD_DIR MODEL_DIR OUT_DIR
 
