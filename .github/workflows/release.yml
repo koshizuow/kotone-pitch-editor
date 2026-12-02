@@ -1,8 +1,8 @@
 # Builds the release packages: Linux in Ubuntu 24.04 (glibc 2.39, the oldest Kotone supports), Windows with MSVC,
 # both with tools/build_*.sh/.cmd (static ncnn, remapped source paths, the tests), then packs both with
 # tools/package.sh and checks them. A pushed version tag (v0.3.0) makes a draft release with the packages and their
-# checksums; we download, try and publish it by hand. Run by hand (workflow_dispatch), it keeps the packages as the
-# run's artifacts only.
+# checksums; we download, try and publish it by hand. On a pull request or run by hand (workflow_dispatch), it keeps
+# the packages as the run's artifacts only.
 #
 # The pitch model is not in git: it is taken from a release package (MODEL_FROM) and checked against its SHA-256.
 name: release
@@ -10,6 +10,7 @@ name: release
 on:
   push:
     tags: ["v*"]
+  pull_request:         # a pull request gets the packages as the run's artifacts, to try before merging
   workflow_dispatch:
 
 permissions:
