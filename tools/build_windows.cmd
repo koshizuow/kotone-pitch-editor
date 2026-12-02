@@ -9,13 +9,7 @@ rem programs.
 setlocal
 set SRC=%~f1
 set PREFIX=%~f2
-rem Visual Studio with the C++ tools, wherever it is (Build Tools on our machines, Enterprise on GitHub's runners)
-for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set VS=%%i
-call "%VS%\Common7\Tools\VsDevCmd.bat" -arch=amd64 -host_arch=amd64 >nul || exit /b 1
-set CARGO=cargo
-if exist "%USERPROFILE%\.cargo\bin\cargo.exe" set CARGO="%USERPROFILE%\.cargo\bin\cargo.exe"
-if defined CARGO_HOME (set CH=%CARGO_HOME%) else (set CH=%USERPROFILE%\.cargo)
-if defined RUSTUP_HOME (set RH=%RUSTUP_HOME%) else (set RH=%USERPROFILE%\.rustup)
+call "%ProgramFiles(x86)%\Microsoft Visual Studio\2022\BuildTools\Common7\Tools\VsDevCmd.bat" -arch=amd64 -host_arch=amd64 >nul || exit /b 1
 if not exist "%PREFIX%\lib\ncnn.lib" (
   cmake -S "%SRC%" -B "%SRC%\build-mt" -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="%PREFIX%" ^
     -DCMAKE_POLICY_DEFAULT_CMP0091=NEW -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded ^
@@ -27,10 +21,10 @@ if not exist "%PREFIX%\lib\ncnn.lib" (
 set NCNN_DIR=%PREFIX%
 cd /d "%~dp0.."
 set HERE=%CD%
-set RUSTFLAGS=-C target-feature=+crt-static -C link-arg=/DELAYLOAD:VCOMP140.DLL -C link-arg=delayimp.lib --remap-path-prefix=%CH%\registry\src=/cargo --remap-path-prefix=%CH%=/cargo --remap-path-prefix=%RH%=/rustup --remap-path-prefix=%HERE%=/kotone
+set RUSTFLAGS=-C target-feature=+crt-static -C link-arg=/DELAYLOAD:VCOMP140.DLL -C link-arg=delayimp.lib --remap-path-prefix=%USERPROFILE%\.cargo\registry\src=/cargo --remap-path-prefix=%USERPROFILE%\.cargo=/cargo --remap-path-prefix=%USERPROFILE%\.rustup=/rustup --remap-path-prefix=%HERE%=/kotone
 set CL=/experimental:deterministic /pathmap:%HERE%=\kotone /pathmap:%USERPROFILE%=\home
-%CARGO% build --release -p kotone -p kotone-plugin || exit /b 1
-%CARGO% test --release --workspace --exclude "ara2-bridge-*" || exit /b 1
+"%USERPROFILE%\.cargo\bin\cargo.exe" build --release -p kotone -p kotone-plugin || exit /b 1
+"%USERPROFILE%\.cargo\bin\cargo.exe" test --release --workspace --exclude "ara2-bridge-*" || exit /b 1
 rem the OpenMP runtime to ship beside the programs
 for /r "%VCToolsRedistDir%x64" %%f in (vcomp140.dll) do if exist "%%f" copy /y "%%f" target\release\vcomp140.dll >nul
 dumpbin /dependents target\release\kotone_plugin.dll
