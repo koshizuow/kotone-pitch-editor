@@ -439,7 +439,7 @@ pub fn install_fonts(ctx: &egui::Context, face: Face) {
             break;
         }
     }
-    // the symbols (▶ ❚ ♯ ♭) where neither has them (Windows)
+    // symbols where neither has them (Windows); the play button is drawn
     fallback("symbols", "C:\\Windows\\Fonts\\seguisym.ttf", 0);
     ctx.set_fonts(fonts);
 }
@@ -1725,7 +1725,22 @@ impl App {
                     self.redo_step();
                 }
                 ui.add_space(16.0);
-                if ui.button(if self.play.is_some() { "❚❚" } else { "▶" }).on_hover_text(t.play_tip).clicked() {
+                // drawn, not a glyph: ▶ and ❚ are in neither bundled typeface (CI: tofu without the system's CJK font)
+                let playing = self.play.is_some();
+                let (rect, resp) = ui.allocate_exact_size(Vec2::new(32.0, 24.0), egui::Sense::click());
+                resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, t.play_tip));
+                let vis = ui.style().interact(&resp);
+                ui.painter().rect_filled(rect, vis.corner_radius, vis.weak_bg_fill);
+                let (c, col) = (rect.center(), if resp.hovered() { TEXT } else { MUTED });
+                if playing {
+                    for dx in [-3.5, 3.5] {
+                        ui.painter().rect_filled(Rect::from_center_size(c + Vec2::new(dx, 0.0), Vec2::new(3.0, 11.0)), 0.5, col);
+                    }
+                } else {
+                    let pts = vec![c + Vec2::new(-4.0, -6.0), c + Vec2::new(6.0, 0.0), c + Vec2::new(-4.0, 6.0)];
+                    ui.painter().add(egui::Shape::convex_polygon(pts, col, egui::Stroke::NONE));
+                }
+                if resp.on_hover_text(t.play_tip).clicked() {
                     if self.play.is_some() {
                         self.playhead = self.now();
                         self.stop();
