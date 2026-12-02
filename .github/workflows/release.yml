@@ -4,7 +4,8 @@
 # checksums; we download, try and publish it by hand. On a pull request or run by hand (workflow_dispatch), it keeps
 # the packages as the run's artifacts only.
 #
-# The pitch model is not in git: it is taken from a release package (MODEL_FROM) and checked against its SHA-256.
+# The pitch model is not in git: it comes from github.com/koshizuow/models (MODELS_RELEASE: files never replaced, the tag
+# never moved), checked against the SHA-256s written here.
 name: release
 
 on:
@@ -19,9 +20,10 @@ permissions:
 env:
   RUST: "1.99.1"
   NCNN_TAG: "20261020"
-  MODEL_FROM: https://github.com/koshizuow/kotone-pitch-editor/releases/download/v0.2.0/kotone-0.2.0-linux-x86_64.tar.gz
+  MODELS_RELEASE: https://github.com/koshizuow/models/releases/download/rmvpe-ncnn-v1
   MODEL_PARAM_SHA256: 2bac6d4ddbff8a33f1cb949622d6b943ad45bcfcf487d5cbf56170e774caa87e
   MODEL_BIN_SHA256: ca9e86a8c50de6c60dcfc54ba98224883de29190a2e5d0834aa3428a5f2d2d79
+  MODEL_LICENSE_SHA256: bec61ed1eb9a3748644ddbc50303aa6978e14eeaba46822e59a006c722b52585
 
 jobs:
   linux:
@@ -124,15 +126,15 @@ jobs:
       - uses: actions/cache@v4
         with:
           path: model
-          key: model-${{ env.MODEL_BIN_SHA256 }}
+          key: model-${{ env.MODEL_BIN_SHA256 }}-${{ env.MODEL_LICENSE_SHA256 }}
       - name: The pitch model
         run: |
-          if [ ! -f model/rmvpe.ncnn.bin ]; then
-            mkdir -p model
-            curl -sSfL "$MODEL_FROM" | tar -xz --wildcards --strip-components=2 -C model '*/kotone-models/rmvpe.ncnn.*'
-          fi
-          echo "$MODEL_PARAM_SHA256  model/rmvpe.ncnn.param" | sha256sum -c
-          echo "$MODEL_BIN_SHA256  model/rmvpe.ncnn.bin" | sha256sum -c
+          mkdir -p model
+          for f in rmvpe.ncnn.param rmvpe.ncnn.bin LICENSE-RVC.txt; do
+            [ -f "model/$f" ] || curl -sSfL "$MODELS_RELEASE/$f" -o "model/$f"
+          done
+          printf '%s  %s\n' "$MODEL_PARAM_SHA256" model/rmvpe.ncnn.param "$MODEL_BIN_SHA256" model/rmvpe.ncnn.bin \
+            "$MODEL_LICENSE_SHA256" model/LICENSE-RVC.txt | sha256sum -c
       - name: Packages
         run: |
           git clone -q --depth 1 --branch "$NCNN_TAG" https://github.com/Tencent/ncnn.git "$RUNNER_TEMP/ncnn"

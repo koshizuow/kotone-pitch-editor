@@ -25,8 +25,9 @@ packages carry each licence text in `licenses/` (`rust-crates.txt`: every crate'
 - `rmvpe.ncnn.param`, `rmvpe.ncnn.bin`: RMVPE (Wei et al., 2023, "RMVPE: A Robust Model for Vocal Pitch Estimation
   in Polyphonic Music"), the weights `rmvpe.pt` of the RVC project
   (https://huggingface.co/lj1995/VoiceConversionWebUI, MIT; sha256 6d62215f…ec193), converted to ncnn by
-  `tools/export_rmvpe_ncnn.py` (pnnx), unchanged otherwise. RMVPE's reference code: Apache-2.0
-  (https://github.com/Dream-High/RMVPE).
+  `tools/export_rmvpe_ncnn.py` (pnnx), unchanged otherwise; published as the release `rmvpe-ncnn-v1` of
+  https://github.com/koshizuow/models (provenance, check and checksums there). Licence text in the packages:
+  `licenses/rmvpe-LICENSE-RVC.txt`. RMVPE's reference code: Apache-2.0 (https://github.com/Dream-High/RMVPE).
 
 ## The P0 prototype (Python, not in the packages)
 
