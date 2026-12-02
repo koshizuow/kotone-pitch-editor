@@ -1,6 +1,6 @@
 [package]
 name = "kotone"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 license = "Apache-2.0"
 description = "Kotone, a pitch editor: the editor on pitch-core and pitch-track, in its own window or a plug-in's"

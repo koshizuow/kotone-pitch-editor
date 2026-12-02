@@ -1,6 +1,6 @@
 [package]
 name = "pitch-track"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 license = "Apache-2.0"
 description = "The pitch editor's pitch tracker: audio to f0 with RMVPE (ncnn), the front end and decoding in Rust"

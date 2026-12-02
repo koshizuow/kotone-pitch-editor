@@ -42,7 +42,7 @@ static DESC: Desc = Desc(clap_plugin_descriptor {
     url: c"https://github.com/koshizuow/kotone-pitch-editor".as_ptr(),
     manual_url: c"https://github.com/koshizuow/kotone-pitch-editor/blob/main/docs/guide.md".as_ptr(),
     support_url: c"https://github.com/koshizuow/kotone-pitch-editor/issues".as_ptr(),
-    version: c"0.2.0".as_ptr(),
+    version: c"0.2.1".as_ptr(),
     description: c"Notes moved by hand: the track captured as the host plays, then edited".as_ptr(),
     features: &FEATURES.0 as *const _ as *const *const c_char,
 });
